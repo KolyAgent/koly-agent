@@ -35,20 +35,17 @@ export function unwrapCdata(s: string): { text: string; hadCdata: boolean } {
  */
 export function stripTags(html: string): string {
   let out = html;
-  for (let prev = ""; out !== prev; ) {
+  let prev;
+  do {
     prev = out;
-    out = stripTagsOnce(out);
-  }
+    out = out
+      .replace(/<!--[\s\S]*?-->/g, " ")
+      .replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, " ")
+      .replace(/<\/?(p|div|br|li|ul|ol|h[1-6]|tr|td|th|section|article|blockquote|pre|figure|figcaption|table|hr)\b[^>]*>/gi, "\n")
+      .replace(/<\/?(td|th|dd|dt|img|input)\b[^>]*>/gi, " ")
+      .replace(/<[^>]*>/g, ""); // inline tags join their text: "<a>bitcoin</a>." stays "bitcoin."
+  } while (out !== prev);
   return out;
-}
-
-function stripTagsOnce(html: string): string {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, " ")
-    .replace(/<\/?(p|div|br|li|ul|ol|h[1-6]|tr|td|th|section|article|blockquote|pre|figure|figcaption|table|hr)\b[^>]*>/gi, "\n")
-    .replace(/<\/?(td|th|dd|dt|img|input)\b[^>]*>/gi, " ")
-    .replace(/<[^>]*>/g, ""); // inline tags join their text: "<a>bitcoin</a>." stays "bitcoin."
 }
 
 export function collapseWhitespace(s: string): string {

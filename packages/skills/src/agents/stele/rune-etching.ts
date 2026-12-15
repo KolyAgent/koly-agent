@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { SkillContext, SkillDef } from "../../types.ts";
 import { bytesToHex, instructions, scriptType, tapscriptOf, type Tx } from "./btc.ts";
 import { runeRisk, type RuneRisk } from "./rune-flags.ts";
-import { blockFacts, iso, sentences, txidInput } from "./shared.ts";
+import { blockFacts, iso, sentences, txidInput, type BlockFacts } from "./shared.ts";
 import { createChain, type Chain } from "./source.ts";
 import {
   COMMIT_CONFIRMATIONS,
@@ -20,6 +20,9 @@ import {
   supplyOf,
   trailingSpacerBits,
   unlockHeight,
+  type Artifact,
+  type Etching,
+  type Terms,
 } from "./runes.ts";
 
 const input = z
@@ -94,12 +97,236 @@ async function hiroRune(ctx: SkillContext, runeId: string): Promise<{ data: Reco
   }
 }
 
+type Check = { check: string; result: "pass" | "fail" | "unknown"; detail: string };
+
+/** Position of the transaction in its block, which with the height makes the rune id. Needs the block's transaction list. */
+async function blockPosition(chain: Chain, block: BlockFacts, txid: string): Promise<number | null> {
+  if (!block.confirmed || !block.hash) return null;
+  const i = (await chain.blockTxids(block.hash)).indexOf(txid);
+  return i >= 0 ? i : null;
+}
+
+/** ord's rules for a given name: unlocked at this height, not reserved, committed 6+ blocks earlier. */
+async function nameChecks(chain: Chain, tx: Tx, rune: bigint, etchHeight: number): Promise<Check[]> {
+  const name = runeName(rune);
+  const min = minimumAtHeight(etchHeight);
+  const tooShort = rune < min;
+  const reserved = rune >= RESERVED;
+  const found = await commitFindings(chain, tx, rune, etchHeight);
+  const ok = found.find((f) => f.ok);
+  return [
+    {
+      check: "name unlocked at this height",
+      result: tooShort ? "fail" : "pass",
+      detail: tooShort
+        ? `${name} is below the minimum name ${runeName(min)} at block ${etchHeight}; it unlocks at block ${unlockHeight(rune) ?? "never"}.`
+        : `At block ${etchHeight} the shortest names allowed are ${runeName(min).length} letters (from ${runeName(min)}); ${name} qualifies.`,
+    },
+    { check: "name not reserved", result: reserved ? "fail" : "pass", detail: reserved ? "Names this long are reserved for etchings that give no name." : "Not in the reserved range." },
+    {
+      check: `commitment ${COMMIT_CONFIRMATIONS}+ blocks old`,
+      result: ok ? "pass" : "fail",
+      detail: ok
+        ? `Input ${ok.input} reveals the name's commitment from taproot output ${ok.commitTxid}, confirmed at block ${ok.commitHeight}, ${ok.confirmationsAtReveal} confirmations before the etching.`
+        : found.length
+          ? `The name's commitment is pushed in input ${found[0]!.input}, but the spent output is ${found[0]!.prevoutType} with ${found[0]!.confirmationsAtReveal ?? "no"} confirmation(s) at the etching; ${COMMIT_CONFIRMATIONS} on a taproot output are needed.`
+          : "No input's tapscript pushes the name's commitment, so the etching does not commit to its name.",
+    },
+    { check: "name not already etched", result: "unknown", detail: "Needs a runes index; a name etched before wins and this etching then creates nothing." },
+  ];
+}
+
+const UNNAMED_CHECK: Check = {
+  check: "name",
+  result: "pass",
+  detail: "No name was given, so the protocol assigns a reserved name from the block and position; there is nothing to commit to.",
+};
+
+function validityOf(checks: Check[], cenotaph: boolean, confirmed: boolean, named: boolean) {
+  const nameFail = checks.some((c) => c.result === "fail" && c.check !== "not a cenotaph");
+  return {
+    verdict: nameFail ? "invalid" : !confirmed ? "pending" : cenotaph ? "cenotaph" : "valid",
+    meaning: nameFail
+      ? "No rune is created by this transaction."
+      : !confirmed
+        ? "Not in a block yet."
+        : cenotaph
+          ? "The rune is created, but with no supply and no mint."
+          : "The rune is created with the terms below.",
+    caveat: named && !nameFail ? "Unless an earlier etching took the same name, which needs a runes index to rule out." : null,
+    checks,
+  };
+}
+
+function mintStatus(terms: Terms, etchBlock: number | null, tip: number, startH: bigint | null, endH: bigint | null): string {
+  if ((terms.cap ?? 0n) === 0n || (terms.amount ?? 0n) === 0n) return "terms set, but cap or amount is zero, so nothing can be minted";
+  if (etchBlock === null && (terms.offsetStart !== null || terms.offsetEnd !== null)) return "the window counts from the etching block, which is not known yet";
+  if (startH !== null && BigInt(tip + 1) < startH) return `not open yet: opens at block ${startH}`;
+  if (endH !== null && BigInt(tip + 1) >= endH) return `closed by height: the last mint block was ${endH - 1n}`;
+  return `open by height at block ${tip + 1}${endH !== null ? `, until block ${endH - 1n}` : ", with no end height"}; how many of the ${terms.cap} mints are used needs a runes index`;
+}
+
+/** Where premined units land: edicts for this rune (id 0:0) place them first, the rest goes to the pointer or the first non-OP_RETURN output. */
+function premineDestination(art: Artifact, tx: Tx) {
+  const edictOutputs = [...new Set(art.edicts.filter((ed) => ed.id.block === 0n && ed.id.tx === 0n).map((ed) => ed.output))];
+  const firstSpendable = tx.outputs.findIndex((o) => scriptType(o.script) !== "op_return");
+  const remainderTo = art.pointer ?? (firstSpendable >= 0 ? firstSpendable : null);
+  return {
+    edictOutputs,
+    remainderTo,
+    note: edictOutputs.length
+      ? `Edicts send premined units to output(s) ${edictOutputs.join(", ")}; whatever they leave goes to output ${remainderTo ?? "none (burned)"}.`
+      : `The whole premine goes to output ${remainderTo ?? "none (burned)"}${art.pointer !== null ? " (set by the pointer)" : ", the first output that is not OP_RETURN"}.`,
+  };
+}
+
+interface EtchingContext {
+  tx: Tx;
+  art: Artifact;
+  e: Etching;
+  block: BlockFacts;
+  tip: number;
+  etchHeight: number;
+  runeId: string | null;
+  name: string | null;
+  spaced: string | null;
+  verdict: string;
+}
+
+/** An etching that is not a cenotaph: its terms, supply, mint window, red flags and where the premine goes. */
+function openEtching(x: EtchingContext) {
+  const { e, block, tip } = x;
+  const terms = e.terms;
+  const divisibility = e.divisibility ?? 0;
+  const max = supplyOf(e)!;
+  const premine = e.premine ?? 0n;
+  const mintable = terms ? (terms.cap ?? 0n) * (terms.amount ?? 0n) : 0n;
+  const window = terms ? mintWindow(terms, block.height) : null;
+  const startH = window?.start ?? null;
+  const endH = window?.end ?? null;
+  const supply = {
+    maxSupply: formatAmount(max, divisibility),
+    maxSupplyRaw: max.toString(),
+    premine: formatAmount(premine, divisibility),
+    premineSharePct: pct(premine, max),
+    mintableSupply: formatAmount(mintable, divisibility),
+    perMint: terms?.amount != null ? formatAmount(terms.amount, divisibility) : null,
+    mintWindow: terms
+      ? { firstBlock: startH?.toString() ?? null, lastBlock: endH === null ? null : (endH - 1n).toString(), status: mintStatus(terms, block.height, tip, startH, endH) }
+      : null,
+    formula: "max supply = premine + cap × amount",
+  };
+  const etching = {
+    runeId: x.runeId,
+    name: x.name,
+    spacedName: x.spaced,
+    nameGiven: e.rune !== null,
+    spacersRaw: e.spacers?.toString() ?? null,
+    divisibility,
+    symbol: e.symbol,
+    symbolShown: e.symbol ?? "¤",
+    premineRaw: e.premine?.toString() ?? null,
+    terms: terms
+      ? {
+          amountRaw: terms.amount?.toString() ?? null,
+          cap: terms.cap?.toString() ?? null,
+          heightStart: terms.heightStart?.toString() ?? null,
+          heightEnd: terms.heightEnd?.toString() ?? null,
+          offsetStart: terms.offsetStart?.toString() ?? null,
+          offsetEnd: terms.offsetEnd?.toString() ?? null,
+        }
+      : null,
+    turbo: e.turbo,
+  };
+  const risk = runeRisk({
+    validityVerdict: x.verdict,
+    cenotaph: false,
+    premineSharePct: supply.premineSharePct,
+    hasTerms: !!terms,
+    cap: terms?.cap ?? null,
+    amount: terms?.amount ?? null,
+    windowStart: startH,
+    windowEnd: endH,
+    etchHeight: x.etchHeight,
+    turbo: e.turbo,
+    opReturnScriptBytes: x.tx.outputs[x.art.vout]!.script.length,
+  });
+  return { etching, supply, risk, premineTo: premine > 0n ? premineDestination(x.art, x.tx) : null };
+}
+
+/** An etching inside a cenotaph keeps only its name: no supply and no mint. */
+function cenotaphEtching(x: EtchingContext) {
+  return {
+    etching: { runeId: x.runeId, name: x.name, spacedName: x.spaced, nameGiven: x.e.rune !== null, note: "On a cenotaph only the name is kept; the rune gets no supply and cannot be minted." },
+    supply: null,
+    risk: runeRisk({
+      validityVerdict: x.verdict,
+      cenotaph: true,
+      premineSharePct: null,
+      hasTerms: false,
+      cap: null,
+      amount: null,
+      windowStart: null,
+      windowEnd: null,
+      etchHeight: x.etchHeight,
+      turbo: false,
+      opReturnScriptBytes: x.tx.outputs[x.art.vout]!.script.length,
+    }),
+    premineTo: null,
+  };
+}
+
+async function etchingFacts(
+  ctx: SkillContext,
+  chain: Chain,
+  at: { tx: Tx; art: Artifact; e: Etching; block: BlockFacts; tip: number; txIndex: number | null; runeId: string | null },
+  notes: string[],
+) {
+  const { tx, art, e, block, tip, txIndex, runeId } = at;
+  const etchHeight = block.height ?? tip + 1;
+  const rune = e.rune ?? (block.height !== null && txIndex !== null ? reservedRune(block.height, txIndex) : null);
+  const name = rune === null ? null : runeName(rune);
+  const spacers = e.spacers ?? 0n;
+
+  const checks = e.rune !== null ? await nameChecks(chain, tx, e.rune, etchHeight) : [UNNAMED_CHECK];
+  if (art.cenotaph) checks.push({ check: "not a cenotaph", result: "fail", detail: `Cenotaph: ${FLAW_TEXT[art.flaw!]}. If the name is valid it is still etched, but with no premine and no open mint terms.` });
+  if (!block.confirmed) checks.push({ check: "confirmed", result: "unknown", detail: "The transaction is not in a block yet; the checks above use the next block's height." });
+  const validity = validityOf(checks, art.cenotaph, block.confirmed, e.rune !== null);
+
+  const spaced = name === null ? null : spacedName(name, spacers);
+  if (name !== null && trailingSpacerBits(name, spacers)) notes.push("The spacers field has bits at or past the last letter; ord ignores them when it shows the name.");
+  const x: EtchingContext = { tx, art, e, block, tip, etchHeight, runeId, name, spaced, verdict: validity.verdict };
+  const parts = art.cenotaph ? cenotaphEtching(x) : openEtching(x);
+
+  const hiro = runeId ? await hiroRune(ctx, runeId) : { data: null, note: null };
+  if (hiro.note) notes.push(hiro.note);
+  return { ...parts, validity, indexer: hiro.data };
+}
+
+function edictRows(art: Artifact, tx: Tx, runeId: string | null) {
+  return art.edicts.map((ed) => ({
+    runeId: ed.id.block === 0n && ed.id.tx === 0n ? (runeId ?? "this etching") : idString(ed.id),
+    amountRaw: ed.amount.toString(),
+    output: ed.output,
+    target: ed.output === tx.outputs.length ? "split across all non-OP_RETURN outputs" : scriptType(tx.outputs[ed.output]!.script),
+  }));
+}
+
+function summaryOf(art: Artifact, facts: Awaited<ReturnType<typeof etchingFacts>> | null, runeId: string | null, edictCount: number): string {
+  if (art.etching && facts) {
+    const n = facts.etching.spacedName ?? "(reserved name, needs the block position)";
+    const supply = facts.supply ? `Max supply ${facts.supply.maxSupply}, premine ${facts.supply.premineSharePct ?? 0}%.` : "";
+    return `${art.cenotaph ? "Cenotaph etching" : "Etching"} of ${n}${runeId ? ` (rune id ${runeId})` : ""}. ${supply} Validity: ${facts.validity.verdict}.`;
+  }
+  if (art.mint) return `${art.cenotaph ? "Cenotaph with a" : "A"} mint of rune ${idString(art.mint)}${edictCount ? ` and ${edictCount} edict(s)` : ""}.`;
+  return `${art.cenotaph ? `Cenotaph (${FLAW_TEXT[art.flaw!]})` : "Runestone"} with ${edictCount} edict(s) and no etching.`;
+}
+
 async function run(inp: Input, ctx: SkillContext) {
   const chain = createChain(ctx, { maxRequests: 20 });
   const [{ tx }, status, tip] = await Promise.all([chain.tx(inp.txid), chain.status(inp.txid), chain.tipHeight()]);
   const block = blockFacts(status, tip);
   const art = decipher(tx);
-  const notes: string[] = [];
   const base = { txid: inp.txid, txidVerified: true, block };
 
   if (!art) {
@@ -116,181 +343,17 @@ async function run(inp: Input, ctx: SkillContext) {
     };
   }
 
-  // Rune id = block:index of the etching transaction. Needs the block's transaction list.
-  let txIndex: number | null = null;
-  if (art.etching && block.confirmed && block.hash) {
-    const ids = await chain.blockTxids(block.hash);
-    const i = ids.indexOf(inp.txid);
-    txIndex = i >= 0 ? i : null;
-  }
+  // Rune id = block:index of the etching transaction.
+  const txIndex = art.etching ? await blockPosition(chain, block, inp.txid) : null;
   const runeId = block.height !== null && txIndex !== null ? `${block.height}:${txIndex}` : null;
-  const etchHeight = block.height ?? tip + 1;
+  const notes: string[] = [];
+  const facts = art.etching ? await etchingFacts(ctx, chain, { tx, art, e: art.etching, block, tip, txIndex, runeId }, notes) : null;
+  const etching = facts?.etching ?? null;
+  const supply = facts?.supply ?? null;
+  const validity = facts?.validity ?? null;
+  const risk = facts?.risk ?? null;
 
-  let etching = null;
-  let validity = null;
-  let supply = null;
-  let hiro: { data: Record<string, unknown> | null; note: string | null } = { data: null, note: null };
-  let risk: RuneRisk | null = null;
-  let premineTo: { edictOutputs: number[]; remainderTo: number | null; note: string } | null = null;
-  const opReturnScriptBytes = tx.outputs[art.vout]!.script.length;
-  if (art.etching) {
-    const e = art.etching;
-    const named = e.rune !== null;
-    const rune = e.rune ?? (block.height !== null && txIndex !== null ? reservedRune(block.height, txIndex) : null);
-    const name = rune === null ? null : runeName(rune);
-    const spacers = e.spacers ?? 0n;
-    const divisibility = e.divisibility ?? 0;
-
-    const checks: { check: string; result: "pass" | "fail" | "unknown"; detail: string }[] = [];
-    if (named) {
-      const min = minimumAtHeight(etchHeight);
-      const tooShort = e.rune! < min;
-      checks.push({
-        check: "name unlocked at this height",
-        result: tooShort ? "fail" : "pass",
-        detail: tooShort
-          ? `${name} is below the minimum name ${runeName(min)} at block ${etchHeight}; it unlocks at block ${unlockHeight(e.rune!) ?? "never"}.`
-          : `At block ${etchHeight} the shortest names allowed are ${runeName(min).length} letters (from ${runeName(min)}); ${name} qualifies.`,
-      });
-      const reserved = e.rune! >= RESERVED;
-      checks.push({ check: "name not reserved", result: reserved ? "fail" : "pass", detail: reserved ? "Names this long are reserved for etchings that give no name." : "Not in the reserved range." });
-      const found = await commitFindings(chain, tx, e.rune!, etchHeight);
-      const ok = found.find((f) => f.ok);
-      checks.push({
-        check: `commitment ${COMMIT_CONFIRMATIONS}+ blocks old`,
-        result: ok ? "pass" : "fail",
-        detail: ok
-          ? `Input ${ok.input} reveals the name's commitment from taproot output ${ok.commitTxid}, confirmed at block ${ok.commitHeight}, ${ok.confirmationsAtReveal} confirmations before the etching.`
-          : found.length
-            ? `The name's commitment is pushed in input ${found[0]!.input}, but the spent output is ${found[0]!.prevoutType} with ${found[0]!.confirmationsAtReveal ?? "no"} confirmation(s) at the etching; ${COMMIT_CONFIRMATIONS} on a taproot output are needed.`
-            : "No input's tapscript pushes the name's commitment, so the etching does not commit to its name.",
-      });
-      checks.push({ check: "name not already etched", result: "unknown", detail: "Needs a runes index; a name etched before wins and this etching then creates nothing." });
-    } else {
-      checks.push({ check: "name", result: "pass", detail: "No name was given, so the protocol assigns a reserved name from the block and position; there is nothing to commit to." });
-    }
-    if (art.cenotaph) checks.push({ check: "not a cenotaph", result: "fail", detail: `Cenotaph: ${FLAW_TEXT[art.flaw!]}. If the name is valid it is still etched, but with no premine and no open mint terms.` });
-    if (!block.confirmed) checks.push({ check: "confirmed", result: "unknown", detail: "The transaction is not in a block yet; the checks above use the next block's height." });
-
-    const nameFail = checks.some((c) => c.result === "fail" && c.check !== "not a cenotaph");
-    validity = {
-      verdict: nameFail ? "invalid" : !block.confirmed ? "pending" : art.cenotaph ? "cenotaph" : "valid",
-      meaning: nameFail
-        ? "No rune is created by this transaction."
-        : !block.confirmed
-          ? "Not in a block yet."
-          : art.cenotaph
-            ? "The rune is created, but with no supply and no mint."
-            : "The rune is created with the terms below.",
-      caveat: named && !nameFail ? "Unless an earlier etching took the same name, which needs a runes index to rule out." : null,
-      checks,
-    };
-
-    const spaced = name === null ? null : spacedName(name, spacers);
-    if (name !== null && trailingSpacerBits(name, spacers)) notes.push("The spacers field has bits at or past the last letter; ord ignores them when it shows the name.");
-    if (!art.cenotaph) {
-      const terms = e.terms;
-      const max = supplyOf(e)!;
-      const premine = e.premine ?? 0n;
-      const mintable = terms ? (terms.cap ?? 0n) * (terms.amount ?? 0n) : 0n;
-      const window = terms ? mintWindow(terms, block.height) : null;
-      const startH = window?.start ?? null;
-      const endH = window?.end ?? null;
-      let mintStatus: string;
-      if (!terms) mintStatus = "no open mint: the whole supply is the premine";
-      else if ((terms.cap ?? 0n) === 0n || (terms.amount ?? 0n) === 0n) mintStatus = "terms set, but cap or amount is zero, so nothing can be minted";
-      else if (block.height === null && (terms.offsetStart !== null || terms.offsetEnd !== null)) mintStatus = "the window counts from the etching block, which is not known yet";
-      else if (startH !== null && BigInt(tip + 1) < startH) mintStatus = `not open yet: opens at block ${startH}`;
-      else if (endH !== null && BigInt(tip + 1) >= endH) mintStatus = `closed by height: the last mint block was ${endH - 1n}`;
-      else mintStatus = `open by height at block ${tip + 1}${endH !== null ? `, until block ${endH - 1n}` : ", with no end height"}; how many of the ${terms.cap} mints are used needs a runes index`;
-      supply = {
-        maxSupply: formatAmount(max, divisibility),
-        maxSupplyRaw: max.toString(),
-        premine: formatAmount(premine, divisibility),
-        premineSharePct: pct(premine, max),
-        mintableSupply: formatAmount(mintable, divisibility),
-        perMint: terms?.amount != null ? formatAmount(terms.amount, divisibility) : null,
-        mintWindow: terms ? { firstBlock: startH?.toString() ?? null, lastBlock: endH === null ? null : (endH - 1n).toString(), status: mintStatus } : null,
-        formula: "max supply = premine + cap × amount",
-      };
-      etching = {
-        runeId,
-        name,
-        spacedName: spaced,
-        nameGiven: named,
-        spacersRaw: e.spacers?.toString() ?? null,
-        divisibility,
-        symbol: e.symbol,
-        symbolShown: e.symbol ?? "¤",
-        premineRaw: e.premine?.toString() ?? null,
-        terms: terms
-          ? {
-              amountRaw: terms.amount?.toString() ?? null,
-              cap: terms.cap?.toString() ?? null,
-              heightStart: terms.heightStart?.toString() ?? null,
-              heightEnd: terms.heightEnd?.toString() ?? null,
-              offsetStart: terms.offsetStart?.toString() ?? null,
-              offsetEnd: terms.offsetEnd?.toString() ?? null,
-            }
-          : null,
-        turbo: e.turbo,
-      };
-      risk = runeRisk({
-        validityVerdict: validity.verdict,
-        cenotaph: false,
-        premineSharePct: supply.premineSharePct,
-        hasTerms: !!terms,
-        cap: terms?.cap ?? null,
-        amount: terms?.amount ?? null,
-        windowStart: startH,
-        windowEnd: endH,
-        etchHeight,
-        turbo: e.turbo,
-        opReturnScriptBytes,
-      });
-      if (premine > 0n) {
-        // Premined units are unallocated: edicts for this rune (id 0:0) place them first, the rest goes to the pointer or the first non-OP_RETURN output.
-        const edictOutputs = [...new Set(art.edicts.filter((ed) => ed.id.block === 0n && ed.id.tx === 0n).map((ed) => ed.output))];
-        const firstSpendable = tx.outputs.findIndex((o) => scriptType(o.script) !== "op_return");
-        const remainderTo = art.pointer ?? (firstSpendable >= 0 ? firstSpendable : null);
-        premineTo = {
-          edictOutputs,
-          remainderTo,
-          note: edictOutputs.length
-            ? `Edicts send premined units to output(s) ${edictOutputs.join(", ")}; whatever they leave goes to output ${remainderTo ?? "none (burned)"}.`
-            : `The whole premine goes to output ${remainderTo ?? "none (burned)"}${art.pointer !== null ? " (set by the pointer)" : ", the first output that is not OP_RETURN"}.`,
-        };
-      }
-    } else {
-      etching = { runeId, name, spacedName: spaced, nameGiven: named, note: "On a cenotaph only the name is kept; the rune gets no supply and cannot be minted." };
-      risk = runeRisk({ validityVerdict: validity.verdict, cenotaph: true, premineSharePct: null, hasTerms: false, cap: null, amount: null, windowStart: null, windowEnd: null, etchHeight, turbo: false, opReturnScriptBytes });
-    }
-    if (runeId) hiro = await hiroRune(ctx, runeId);
-    if (hiro.note) notes.push(hiro.note);
-  }
-
-  const edicts = art.edicts.map((ed) => ({
-    runeId: ed.id.block === 0n && ed.id.tx === 0n ? (runeId ?? "this etching") : idString(ed.id),
-    amountRaw: ed.amount.toString(),
-    output: ed.output,
-    target: ed.output === tx.outputs.length ? "split across all non-OP_RETURN outputs" : scriptType(tx.outputs[ed.output]!.script),
-  }));
-  const kind = art.cenotaph ? "cenotaph" : "runestone";
-  const cenotaph = art.cenotaph
-    ? {
-        flaw: art.flaw,
-        explanation: FLAW_TEXT[art.flaw!],
-        effect: "All runes in the inputs are burned. A mint in a cenotaph still counts against the cap but its runes are burned; an etching in one creates the rune with no supply.",
-      }
-    : null;
-
-  let summary: string;
-  if (art.etching && etching) {
-    const n = etching.spacedName ?? "(reserved name, needs the block position)";
-    summary = `${art.cenotaph ? "Cenotaph etching" : "Etching"} of ${n}${runeId ? ` (rune id ${runeId})` : ""}. ${supply ? `Max supply ${supply.maxSupply}, premine ${supply.premineSharePct ?? 0}%.` : ""} Validity: ${validity!.verdict}.`;
-  } else if (art.mint) summary = `${art.cenotaph ? "Cenotaph with a" : "A"} mint of rune ${idString(art.mint)}${edicts.length ? ` and ${edicts.length} edict(s)` : ""}.`;
-  else summary = `${art.cenotaph ? `Cenotaph (${FLAW_TEXT[art.flaw!]})` : "Runestone"} with ${edicts.length} edict(s) and no etching.`;
-
+  const edicts = edictRows(art, tx, runeId);
   const fail = validity?.checks.find((c) => c.result === "fail" && c.check !== "not a cenotaph") ?? null;
   const reading = runeReading({
     txid: inp.txid,
@@ -315,23 +378,29 @@ async function run(inp: Input, ctx: SkillContext) {
 
   return {
     ...base,
-    summary,
+    summary: summaryOf(art, facts, runeId, edicts.length),
     reading,
     found: true,
-    kind,
+    kind: art.cenotaph ? "cenotaph" : "runestone",
     runestoneOutput: art.vout,
     payloadHex: bytesToHex(art.payload).slice(0, 400),
     etching,
     supply,
     validity,
     redFlags: risk,
-    premineTo,
+    premineTo: facts?.premineTo ?? null,
     mint: art.mint ? idString(art.mint) : null,
     pointer: art.pointer,
     edicts,
-    cenotaph,
+    cenotaph: art.cenotaph
+      ? {
+          flaw: art.flaw,
+          explanation: FLAW_TEXT[art.flaw!],
+          effect: "All runes in the inputs are burned. A mint in a cenotaph still counts against the cap but its runes are burned; an etching in one creates the rune with no supply.",
+        }
+      : null,
     unknownTags: art.unknownTags,
-    indexer: hiro.data,
+    indexer: facts?.indexer ?? null,
     notKnowableHere: ["How many times the rune has been minted, and so the current supply.", "Which runes the inputs held, and so what moved or burned.", "Whether another etching took this name first."],
     source: chain.stats().source,
     asOf: iso(ctx.now()),

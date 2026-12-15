@@ -523,9 +523,21 @@ function analyseSeaport(r: Run, primaryType: string, m: Record<string, unknown>)
   if (items > 3) r.s.push({ rule: "many-items", weight: 30, detail: `the signature offers ${items} items at once` });
 }
 
-async function analyseTyped(r: Run, t: z.infer<typeof typedInput>) {
-  const { effects, s } = r;
-  const m = t.message;
+type Typed = z.infer<typeof typedInput>;
+
+/** What the typed-data handlers share: the message, the parsed domain and whether it targets this chain. */
+interface TypedView {
+  m: Record<string, unknown>;
+  domainName: string;
+  vc: { address: Address | null; numeric: boolean };
+  /** The verifying contract as given, for display. */
+  verifying: string;
+  sameChain: boolean;
+}
+
+/** Checks on the EIP-712 domain: the chain it names and whether its verifying contract fits the app it claims to be. */
+function domainChecks(r: Run, t: Typed): TypedView {
+  const { s } = r;
   const domainName = typeof t.domain.name === "string" ? t.domain.name : "";
   const isHyperliquid = domainName === "HyperliquidSignTransaction" || (domainName === "Exchange" && t.primaryType === "Agent");
   const domainChain = asBig(t.domain.chainId);
@@ -541,117 +553,147 @@ async function analyseTyped(r: Run, t: z.infer<typeof typedInput>) {
     s.push({ rule: "hyperliquid-domain-mismatch", weight: 40, detail: `the domain claims to be Hyperliquid but names verifying contract ${vc.address}; Hyperliquid signatures always use the zero address` });
   if (domainName === "Permit2" && vc.address && vc.address.toLowerCase() !== PERMIT2)
     s.push({ rule: "domain-mismatch", weight: 35, detail: `the domain says Permit2 but the verifying contract is ${vc.address}, not the canonical Permit2 ${getAddress(PERMIT2)}` });
-  const sameChain = domainChain === null || domainChain === wanted;
+  return { m: t.message, domainName, vc, verifying, sameChain: domainChain === null || domainChain === wanted };
+}
 
+/** EIP-2612 or DAI-style permit: an off-chain allowance anyone holding the signature can submit. */
+async function typedPermit(r: Run, v: TypedView) {
+  const { effects, s } = r;
+  const { m, vc, verifying } = v;
+  const sp = addrField(m.spender);
+  const spender = sp.address;
+  if (!spender) {
+    s.push({ rule: "bad-permit", weight: 40, detail: "a Permit without a valid spender address" });
+    return;
+  }
+  if (sp.numeric) numericSignal(r, "the spender", m.spender, spender);
+  // EIP-2612 has value; DAI-style permits have allowed (true = unlimited).
+  const value = m.allowed === true ? maxUint256 : (asBig(m.value) ?? 0n);
+  const dl = deadlineText(m.deadline ?? m.expiry, r.ctx.now());
+  effects.push({ action: "permit-signature", detail: `lets ${who(spender)} spend ${amountText(value, UNLIMITED)} of ${verifying ? who(verifying) : "an unnamed token"}, ${dl.text}; anyone holding the signature can submit it` });
+  s.push({ rule: "offchain-permit", weight: 25, detail: "an off-chain permit costs no gas to sign and is the most common drainer signature (56.7% of 2024's large losses)" });
+  longDeadline(r, "long-deadline", "the permit", dl.farDays);
+  if (vc.address && v.sameChain && (await isWallet(r.ctx, r.chain, vc.address)) === true)
+    s.push({ rule: "permit-domain-not-token", weight: 30, detail: `the token named in the domain, ${vc.address}, is not a contract on ${r.chain}: the request does not match a real token here` });
+  if (value > 0n) await spenderSignals(r, spender, value >= UNLIMITED, `token ${verifying ? who(verifying) : "(unnamed)"}`);
+}
+
+/** Permit2 AllowanceTransfer (PermitSingle, PermitBatch): sets allowances on one or more tokens. */
+async function typedPermit2Allowance(r: Run, primaryType: string, v: TypedView) {
+  const { effects, s } = r;
+  const { m } = v;
+  const details = (primaryType === "PermitSingle" ? [m.details] : Array.isArray(m.details) ? m.details : []) as Record<string, unknown>[];
+  const sp = addrField(m.spender);
+  const spender = sp.address;
+  if (!spender) {
+    s.push({ rule: "bad-permit", weight: 40, detail: "a Permit2 signature without a valid spender address" });
+    return;
+  }
+  if (sp.numeric) numericSignal(r, "the spender", m.spender, spender);
+  let unlimited = false;
+  let longest: number | null = null;
+  for (const d of details) {
+    const amount = asBig(d?.amount) ?? 0n;
+    if (amount >= UNLIMITED_160) unlimited = true;
+    const exp = permit2Expiry(d?.expiration, r.ctx.now());
+    if (exp.farDays !== null && (longest === null || exp.farDays > longest)) longest = exp.farDays;
+    effects.push({ action: "permit2-signature", detail: `signs a Permit2 allowance of ${amountText(amount, UNLIMITED_160)} of ${who(String(d?.token))} to ${who(spender)}, ${exp.text}` });
+  }
+  s.push({ rule: "offchain-permit", weight: 25, detail: `a Permit2 ${primaryType} signature costs no gas and sets real allowances` });
+  longDeadline(r, "long-allowance", "the Permit2 allowance", longest);
+  longDeadline(r, "long-deadline", "the signature", deadlineText(m.sigDeadline, r.ctx.now()).farDays);
+  await spenderSignals(r, spender, unlimited, "tokens via Permit2");
+  if (details.length > 3) s.push({ rule: "many-tokens", weight: 30, detail: `the signature covers ${details.length} tokens at once` });
+}
+
+/** Permit2 SignatureTransfer: the signature itself moves the tokens once the spender submits it. */
+async function typedSignatureTransfer(r: Run, v: TypedView) {
+  const { effects, s } = r;
+  const { m } = v;
+  const permitted = (Array.isArray(m.permitted) ? m.permitted : [m.permitted]) as Record<string, unknown>[];
+  const sp = addrField(m.spender);
+  const spender = sp.address;
+  if (sp.numeric && spender) numericSignal(r, "the spender", m.spender, spender);
+  for (const p of permitted) effects.push({ action: "permit2-transfer-signature", detail: `lets ${spender ? who(spender) : "the submitter"} take ${amountText(asBig(p?.amount) ?? 0n, UNLIMITED)} of ${who(String(p?.token))} from your wallet in one go` });
+  s.push({ rule: "signature-transfer", weight: 35, detail: "a Permit2 transfer signature: whoever holds it can pull the tokens without another approval from you" });
+  longDeadline(r, "long-deadline", "the transfer signature", deadlineText(m.deadline, r.ctx.now()).farDays);
+  if (spender) await spenderSignals(r, spender, permitted.some((p) => (asBig(p?.amount) ?? 0n) >= UNLIMITED), "tokens via Permit2");
+  if (permitted.length > 3) s.push({ rule: "many-tokens", weight: 30, detail: `the signature covers ${permitted.length} tokens at once` });
+}
+
+/** A Safe owner's approval of a transaction: analysed as the call the Safe would make. */
+async function typedSafeTx(r: Run, v: TypedView) {
+  const { m, vc, verifying } = v;
+  const to = addr(m.to);
+  const operation = Number(asBig(m.operation) ?? 0n);
+  const value = asBig(m.value) ?? 0n;
+  const data = typeof m.data === "string" && isHex(m.data) ? (m.data as Hex) : ("0x" as Hex);
+  r.effects.push({ action: "safe-signature", detail: `approves a transaction from Safe ${verifying || "(unnamed)"}${m.nonce !== undefined ? ` (nonce ${String(m.nonce)})` : ""}: a ${operation === 1 ? "delegatecall" : "call"} to ${to ? who(to) : "?"}${value > 0n ? ` with ${formatEther(value)} HYPE` : ""}` });
+  if (!to) {
+    r.s.push({ rule: "bad-safe-tx", weight: 40, detail: "a SafeTx without a valid target address" });
+    return;
+  }
+  await analyseSafeOp({ ...r, from: vc.address }, to, value, data, operation, 0);
+}
+
+/** Blur's bulk-listing root and single orders; other apps' Root and Order messages are only described. */
+function typedBlur(r: Run, primaryType: "Root" | "Order", v: TypedView) {
+  const { effects, s } = r;
+  const { m, domainName } = v;
+  if (domainName !== "Blur Exchange") {
+    const article = primaryType === "Order" ? "an" : "a";
+    effects.push({ action: "typed-signature", detail: `signs ${article} ${primaryType} message for ${domainName || "an unnamed app"}` });
+    return;
+  }
+  if (primaryType === "Root") {
+    effects.push({ action: "marketplace-order", detail: "signs a Blur bulk-listing root: one hash that can stand for any number of listings, none of which the wallet can show" });
+    s.push({ rule: "blur-bulk-root", weight: 45, detail: "a blind Blur bulk-listing signature: fake Blur sites use it to list every NFT you approved and buy them for nothing" });
+    return;
+  }
+  const price = asBig(m.price) ?? 0n;
+  const sell = String(m.side) === "1";
+  effects.push({ action: "marketplace-order", detail: `signs a Blur ${sell ? "listing" : "bid"} for collection ${String(m.collection ?? "?")} at ${price.toString()} (base units)` });
+  if (sell && price <= DUST) s.push({ rule: "blur-free-listing", weight: 80, detail: "the Blur listing price is zero or dust: signing gives the item away" });
+  else s.push({ rule: "blur-order", weight: 25, detail: "a Blur order: check the price against what you meant" });
+}
+
+/** Hyperliquid's L1 action signature ("Agent" on the "Exchange" domain) carries only a hash of the action. */
+function typedAgent(r: Run, v: TypedView) {
+  const { m, domainName } = v;
+  if (domainName !== "Exchange") {
+    r.effects.push({ action: "typed-signature", detail: `signs an Agent message for ${domainName || "an unnamed app"}` });
+    return;
+  }
+  r.effects.push({ action: "hyperliquid-l1-action", detail: `signs a Hyperliquid exchange action (orders, cancels, leverage, vault or staking moves) whose contents are only a hash here: the wallet cannot show what it does${m.source === "b" ? " (testnet)" : ""}` });
+  r.s.push({ rule: "blind-hyperliquid-action", weight: 30, detail: "a blind Hyperliquid action signature: sign it only on app.hyperliquid.xyz or with your own code" });
+}
+
+async function analyseTyped(r: Run, t: Typed) {
+  const v = domainChecks(r, t);
   switch (t.primaryType) {
-    case "Permit": {
-      const sp = addrField(m.spender);
-      const spender = sp.address;
-      if (!spender) {
-        s.push({ rule: "bad-permit", weight: 40, detail: "a Permit without a valid spender address" });
-        break;
-      }
-      if (sp.numeric) numericSignal(r, "the spender", m.spender, spender);
-      // EIP-2612 has value; DAI-style permits have allowed (true = unlimited).
-      const value = m.allowed === true ? maxUint256 : (asBig(m.value) ?? 0n);
-      const dl = deadlineText(m.deadline ?? m.expiry, r.ctx.now());
-      effects.push({ action: "permit-signature", detail: `lets ${who(spender)} spend ${amountText(value, UNLIMITED)} of ${verifying ? who(verifying) : "an unnamed token"}, ${dl.text}; anyone holding the signature can submit it` });
-      s.push({ rule: "offchain-permit", weight: 25, detail: "an off-chain permit costs no gas to sign and is the most common drainer signature (56.7% of 2024's large losses)" });
-      longDeadline(r, "long-deadline", "the permit", dl.farDays);
-      if (vc.address && sameChain && (await isWallet(r.ctx, r.chain, vc.address)) === true)
-        s.push({ rule: "permit-domain-not-token", weight: 30, detail: `the token named in the domain, ${vc.address}, is not a contract on ${r.chain}: the request does not match a real token here` });
-      if (value > 0n) await spenderSignals(r, spender, value >= UNLIMITED, `token ${verifying ? who(verifying) : "(unnamed)"}`);
-      break;
-    }
+    case "Permit":
+      return typedPermit(r, v);
     case "PermitSingle":
-    case "PermitBatch": {
-      const details = (t.primaryType === "PermitSingle" ? [m.details] : Array.isArray(m.details) ? m.details : []) as Record<string, unknown>[];
-      const sp = addrField(m.spender);
-      const spender = sp.address;
-      if (!spender) {
-        s.push({ rule: "bad-permit", weight: 40, detail: "a Permit2 signature without a valid spender address" });
-        break;
-      }
-      if (sp.numeric) numericSignal(r, "the spender", m.spender, spender);
-      let unlimited = false;
-      let longest: number | null = null;
-      for (const d of details) {
-        const amount = asBig(d?.amount) ?? 0n;
-        if (amount >= UNLIMITED_160) unlimited = true;
-        const exp = permit2Expiry(d?.expiration, r.ctx.now());
-        if (exp.farDays !== null && (longest === null || exp.farDays > longest)) longest = exp.farDays;
-        effects.push({ action: "permit2-signature", detail: `signs a Permit2 allowance of ${amountText(amount, UNLIMITED_160)} of ${who(String(d?.token))} to ${who(spender)}, ${exp.text}` });
-      }
-      s.push({ rule: "offchain-permit", weight: 25, detail: `a Permit2 ${t.primaryType} signature costs no gas and sets real allowances` });
-      longDeadline(r, "long-allowance", "the Permit2 allowance", longest);
-      longDeadline(r, "long-deadline", "the signature", deadlineText(m.sigDeadline, r.ctx.now()).farDays);
-      await spenderSignals(r, spender, unlimited, "tokens via Permit2");
-      if (details.length > 3) s.push({ rule: "many-tokens", weight: 30, detail: `the signature covers ${details.length} tokens at once` });
-      break;
-    }
+    case "PermitBatch":
+      return typedPermit2Allowance(r, t.primaryType, v);
     case "PermitTransferFrom":
     case "PermitBatchTransferFrom":
     case "PermitWitnessTransferFrom":
-    case "PermitBatchWitnessTransferFrom": {
-      // Permit2 SignatureTransfer: the signature itself moves the tokens once the spender submits it.
-      const permitted = (Array.isArray(m.permitted) ? m.permitted : [m.permitted]) as Record<string, unknown>[];
-      const sp = addrField(m.spender);
-      const spender = sp.address;
-      if (sp.numeric && spender) numericSignal(r, "the spender", m.spender, spender);
-      for (const p of permitted) effects.push({ action: "permit2-transfer-signature", detail: `lets ${spender ? who(spender) : "the submitter"} take ${amountText(asBig(p?.amount) ?? 0n, UNLIMITED)} of ${who(String(p?.token))} from your wallet in one go` });
-      s.push({ rule: "signature-transfer", weight: 35, detail: "a Permit2 transfer signature: whoever holds it can pull the tokens without another approval from you" });
-      longDeadline(r, "long-deadline", "the transfer signature", deadlineText(m.deadline, r.ctx.now()).farDays);
-      if (spender) await spenderSignals(r, spender, permitted.some((p) => (asBig(p?.amount) ?? 0n) >= UNLIMITED), "tokens via Permit2");
-      if (permitted.length > 3) s.push({ rule: "many-tokens", weight: 30, detail: `the signature covers ${permitted.length} tokens at once` });
-      break;
-    }
+    case "PermitBatchWitnessTransferFrom":
+      return typedSignatureTransfer(r, v);
     case "OrderComponents":
     case "BulkOrder":
-      analyseSeaport(r, t.primaryType, m);
-      break;
-    case "SafeTx": {
-      const to = addr(m.to);
-      const operation = Number(asBig(m.operation) ?? 0n);
-      const value = asBig(m.value) ?? 0n;
-      const data = typeof m.data === "string" && isHex(m.data) ? (m.data as Hex) : ("0x" as Hex);
-      effects.push({ action: "safe-signature", detail: `approves a transaction from Safe ${verifying || "(unnamed)"}${m.nonce !== undefined ? ` (nonce ${String(m.nonce)})` : ""}: a ${operation === 1 ? "delegatecall" : "call"} to ${to ? who(to) : "?"}${value > 0n ? ` with ${formatEther(value)} HYPE` : ""}` });
-      if (!to) {
-        s.push({ rule: "bad-safe-tx", weight: 40, detail: "a SafeTx without a valid target address" });
-        break;
-      }
-      await analyseSafeOp({ ...r, from: vc.address }, to, value, data, operation, 0);
-      break;
-    }
+      return analyseSeaport(r, t.primaryType, v.m);
+    case "SafeTx":
+      return typedSafeTx(r, v);
     case "Root":
-      if (domainName === "Blur Exchange") {
-        effects.push({ action: "marketplace-order", detail: "signs a Blur bulk-listing root: one hash that can stand for any number of listings, none of which the wallet can show" });
-        s.push({ rule: "blur-bulk-root", weight: 45, detail: "a blind Blur bulk-listing signature: fake Blur sites use it to list every NFT you approved and buy them for nothing" });
-        break;
-      }
-      effects.push({ action: "typed-signature", detail: `signs a Root message for ${domainName || "an unnamed app"}` });
-      break;
     case "Order":
-      if (domainName === "Blur Exchange") {
-        const price = asBig(m.price) ?? 0n;
-        const sell = String(m.side) === "1";
-        effects.push({ action: "marketplace-order", detail: `signs a Blur ${sell ? "listing" : "bid"} for collection ${String(m.collection ?? "?")} at ${price.toString()} (base units)` });
-        if (sell && price <= DUST) s.push({ rule: "blur-free-listing", weight: 80, detail: "the Blur listing price is zero or dust: signing gives the item away" });
-        else s.push({ rule: "blur-order", weight: 25, detail: "a Blur order: check the price against what you meant" });
-        break;
-      }
-      effects.push({ action: "typed-signature", detail: `signs an Order message for ${domainName || "an unnamed app"}` });
-      break;
+      return typedBlur(r, t.primaryType, v);
     case "Agent":
-      if (domainName === "Exchange") {
-        effects.push({ action: "hyperliquid-l1-action", detail: `signs a Hyperliquid exchange action (orders, cancels, leverage, vault or staking moves) whose contents are only a hash here: the wallet cannot show what it does${m.source === "b" ? " (testnet)" : ""}` });
-        s.push({ rule: "blind-hyperliquid-action", weight: 30, detail: "a blind Hyperliquid action signature: sign it only on app.hyperliquid.xyz or with your own code" });
-        break;
-      }
-      effects.push({ action: "typed-signature", detail: `signs an Agent message for ${domainName || "an unnamed app"}` });
-      break;
+      return typedAgent(r, v);
     default:
-      if (t.primaryType.startsWith("HyperliquidTransaction:")) analyseHyperliquid(r, t.primaryType.split(":")[1] ?? "", m);
-      else effects.push({ action: "typed-signature", detail: `signs a ${t.primaryType} message for ${domainName || "an unnamed app"}` });
+      if (t.primaryType.startsWith("HyperliquidTransaction:")) analyseHyperliquid(r, t.primaryType.split(":")[1] ?? "", v.m);
+      else r.effects.push({ action: "typed-signature", detail: `signs a ${t.primaryType} message for ${v.domainName || "an unnamed app"}` });
   }
 }
 

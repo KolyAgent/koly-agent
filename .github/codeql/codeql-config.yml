@@ -1,0 +1,7 @@
+name: Koly CodeQL config
+
+# Vendored libraries and recorded data are not our code.
+paths-ignore:
+  - contracts/lib
+  - apps/web/lib/samples.json
+  - "**/test/fixtures"

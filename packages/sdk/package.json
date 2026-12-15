@@ -2,6 +2,16 @@
   "name": "@kolyagent/sdk",
   "version": "0.1.0",
   "description": "Find AI agent skills on Koly and pay for them per call in HYPE (Elysium, HyperEVM or HyperCore) over x402. Includes an MCP server.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KolyAgent/koly-agent.git",
+    "directory": "packages/sdk"
+  },
+  "bugs": {
+    "url": "https://github.com/KolyAgent/koly-agent/issues"
+  },
+  "homepage": "https://kolyagent.com",
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -12,6 +22,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-exclude=test/** --test-coverage-lines=85 --test-coverage-branches=60 --test-coverage-functions=80 test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
@@ -23,5 +34,8 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }

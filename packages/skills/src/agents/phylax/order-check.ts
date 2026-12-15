@@ -180,6 +180,239 @@ async function accountChecks(
   };
 }
 
+type Side = "buy" | "sell";
+
+/** What every rule below needs to know about the order being checked. */
+interface OrderPlan {
+  m: Market;
+  side: Side;
+  /** Size after rounding to the lot; 0 when it rounds to nothing. */
+  sizeN: number;
+  reduceOnly: boolean;
+  leverage: number | undefined;
+  user: string | undefined;
+  /** An amount in the market's quote: dollars on perps, the quote token on spot. */
+  money: (v: number) => string;
+}
+
+/** Whether the market can be traded at all, and how its mark sits against the oracle. */
+function marketStatusChecks(m: Market, ref: number | null, out: Finding[]): void {
+  if (m.delisted) out.push({ check: "market", level: "reject", detail: `${m.label} is delisted on Hyperliquid` });
+  if (ref === null) out.push({ check: "market", level: "reject", detail: `${m.label} has no live price right now` });
+  if (!m.delisted && ref !== null) out.push({ check: "market", level: "ok", detail: `${m.label} is live, mark ${ref}` });
+  if (m.onlyIsolated) out.push({ check: "margin-mode", level: "info", detail: `${m.label} trades in isolated margin only` });
+  if (m.dex)
+    out.push({ check: "builder-dex", level: "info", detail: `${m.label} is on the builder-deployed dex "${m.dex}": its deployer sets the oracle price and can halt the market, which settles every position at the mark price` });
+  if (m.kind === "perp" && m.markPx !== null && m.oraclePx !== null && m.oraclePx > 0) {
+    const gap = Math.abs(m.markPx / m.oraclePx - 1);
+    if (gap >= MARK_ORACLE_GAP)
+      out.push({
+        check: "mark-oracle-gap",
+        level: m.dex ? "info" : "warn",
+        detail: `the mark ${m.markPx} is ${pct(gap)}% from the oracle ${m.oraclePx}${m.dex ? " (common on builder dexes while the underlying market is closed)" : ": the market is dislocated, and margin and liquidations follow the mark"}`,
+      });
+  }
+}
+
+/** Size against the market's lot. Returns the size to send, rounded down when it has too many decimals. */
+function lotCheck(size: string, m: Market, out: Finding[]): string {
+  let sz = size;
+  if (decimalsOf(size) > m.szDecimals) {
+    sz = roundSize(size, m.szDecimals);
+    out.push({ check: "size-precision", level: "reject", detail: `size ${size} has ${decimalsOf(size)} decimals; ${m.label} allows ${m.szDecimals}${Number(sz) > 0 ? `: use ${sz}` : ""}` });
+  } else out.push({ check: "size-precision", level: "ok", detail: `size fits ${m.szDecimals} decimals` });
+  if (!(Number(sz) > 0)) out.push({ check: "size-precision", level: "reject", detail: `the smallest size on ${m.label} is ${(10 ** -m.szDecimals).toFixed(m.szDecimals)}` });
+  return sz;
+}
+
+/** Price against the tick rules. Returns the price to send, rounded toward the passive side when it does not fit. */
+function tickCheck(price: string | undefined, side: Side, m: Market, out: Finding[]): string | undefined {
+  if (price === undefined) return undefined;
+  const pc = checkPrice(price, m.szDecimals, m.maxDecimals);
+  if (pc.ok) {
+    out.push({ check: "price-tick", level: "ok", detail: `price fits the tick rules (${pc.sigFigs} significant figures, ${pc.decimals} of ${pc.maxDecimals} decimals allowed)` });
+    return price;
+  }
+  // Round toward the passive side, so the fix never makes the order more aggressive.
+  const px = roundPrice(Number(price), m.szDecimals, m.maxDecimals, side === "buy" ? "down" : "up");
+  out.push({ check: "price-tick", level: "reject", detail: `${pc.reason}: Hyperliquid rejects it; use ${px}` });
+  return px;
+}
+
+interface BookView {
+  book: L2Book | null;
+  bestBid: number | null;
+  bestAsk: number | null;
+  mid: number | null;
+}
+
+async function readBook(ctx: SkillContext, m: Market, ref: number | null, sizeN: number, out: Finding[]): Promise<BookView> {
+  const raw = ref !== null && sizeN > 0 ? await ctx.chains.hlInfo<L2Book>({ type: "l2Book", coin: m.coin }).catch(() => null) : null;
+  const book = isBook(raw) ? raw : null;
+  const bestBid = num(book?.levels[0][0]?.px);
+  const bestAsk = num(book?.levels[1][0]?.px);
+  const mid = m.midPx ?? (bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : ref);
+  if (ref !== null && sizeN > 0 && !book) out.push({ check: "book", level: "warn", detail: "could not read the order book; depth and slippage were not checked" });
+  return { book, bestBid, bestAsk, mid };
+}
+
+/** A limit order: distance from the mark and the oracle, and whether it crosses the book. Returns the immediate fill, if any. */
+function limitOrderChecks(o: OrderPlan, px: string, pxN: number, ref: number, view: BookView, out: Finding[]): BookWalk | null {
+  const { m, side } = o;
+  const dev = (pxN - ref) / ref;
+  const aggressive = side === "buy" ? dev > 0 : dev < 0;
+  const ratio = pxN / ref;
+  if (ratio >= DECIMAL_SLIP || ratio <= 1 / DECIMAL_SLIP) out.push({ check: "price-distance", level: "reject", detail: `limit ${px} is ${sig(ratio, 3)}x the mark ${ref}: looks like a misplaced decimal point` });
+  else if (aggressive && Math.abs(dev) >= AGGRESSIVE_REJECT) out.push({ check: "price-distance", level: "reject", detail: `limit ${px} is ${pct(Math.abs(dev))}% ${side === "buy" ? "above" : "below"} the mark ${ref}: a fat-finger price that would sweep the book` });
+  else if (aggressive && Math.abs(dev) >= AGGRESSIVE_WARN) out.push({ check: "price-distance", level: "warn", detail: `limit ${px} is ${pct(Math.abs(dev))}% ${side === "buy" ? "above" : "below"} the mark ${ref}` });
+  else if (!aggressive && Math.abs(dev) >= PASSIVE_WARN) out.push({ check: "price-distance", level: "warn", detail: `limit ${px} is ${pct(Math.abs(dev))}% ${side === "buy" ? "below" : "above"} the mark ${ref}: it will likely rest unfilled` });
+  else out.push({ check: "price-distance", level: "ok", detail: `limit is ${pct(Math.abs(dev))}% ${dev >= 0 ? "above" : "below"} the mark` });
+  if (m.oraclePx !== null) {
+    const od = Math.abs(pxN - m.oraclePx) / m.oraclePx;
+    if (od >= AGGRESSIVE_REJECT && Math.abs(dev) < AGGRESSIVE_REJECT) out.push({ check: "oracle-distance", level: "warn", detail: `limit is ${pct(od)}% from the oracle price ${m.oraclePx}; Hyperliquid rejects orders priced too far from the oracle` });
+  }
+  const { book, bestBid, bestAsk } = view;
+  const crosses = side === "buy" ? bestAsk !== null && pxN >= bestAsk : bestBid !== null && pxN <= bestBid;
+  if (!book || !crosses) return null;
+  const walk = walkBook(book, side, o.sizeN, pxN);
+  out.push({
+    check: "crosses-book",
+    level: "info",
+    detail: `the limit crosses the ${side === "buy" ? "best ask" : "best bid"} (${side === "buy" ? bestAsk : bestBid}): about ${sig(walk.filled)} of ${sig(o.sizeN)} fills at once as a taker${walk.avgPx ? ` at an average ${sig(walk.avgPx)}` : ""}${walk.filled < o.sizeN - 1e-12 ? ", the rest rests on the book" : ""}. Use post-only (Alo) if you meant to be a maker`,
+  });
+  return walk;
+}
+
+/**
+ * A market order. Hyperliquid has no true market order; front-ends send an aggressive IOC limit. Walks the visible
+ * book for the fill, the slippage and a protective IOC limit price.
+ */
+function marketOrderChecks(o: OrderPlan, book: L2Book, mid: number, out: Finding[]): { walk: BookWalk; estimate: Record<string, unknown>; suggestedPx: string | null } {
+  const { m, side, sizeN } = o;
+  const walk = walkBook(book, side, sizeN);
+  let suggestedPx: string | null = null;
+  if (walk.filled === 0) out.push({ check: "liquidity", level: "reject", detail: "no resting orders on that side of the book: a market order would not fill" });
+  else {
+    const slip = Math.abs((walk.avgPx! - mid) / mid);
+    const worstSlip = Math.abs((walk.worstPx! - mid) / mid);
+    if (walk.exhausted) out.push({ check: "liquidity", level: "warn", detail: `the visible book (${walk.levelsUsed} levels) holds only ${sig(walk.filled)} of ${sig(sizeN)}; the rest would fill further away or not at all` });
+    else out.push({ check: "liquidity", level: "ok", detail: `the visible book fills the whole size within ${walk.levelsUsed} level${walk.levelsUsed === 1 ? "" : "s"}` });
+    const level = slip >= SLIPPAGE_REJECT ? "reject" : slip >= SLIPPAGE_WARN ? "warn" : "ok";
+    out.push({ check: "slippage", level, detail: `average fill about ${sig(walk.avgPx!)}, ${pct(slip)}% from mid ${sig(mid)} (last level ${pct(worstSlip)}% away)${level === "reject" ? ": split the order or use a limit" : ""}` });
+    // A protective IOC limit at the last level needed: it fills the visible depth and caps the slippage there.
+    suggestedPx = roundPrice(walk.worstPx!, m.szDecimals, m.maxDecimals, side === "buy" ? "up" : "down");
+  }
+  const estimate = { avgFillPx: sig(walk.avgPx ?? 0), worstPx: walk.worstPx, slippagePct: walk.avgPx ? pct(Math.abs((walk.avgPx - mid) / mid)) : null, filledSize: sig(walk.filled), bookExhausted: walk.exhausted };
+  return { walk, estimate, suggestedPx };
+}
+
+interface Execution {
+  pxN: number | null;
+  walk: BookWalk | null;
+  estimate: Record<string, unknown> | null;
+  tif: "Gtc" | "Ioc";
+  suggestedPx: string | null;
+}
+
+/** How the order would execute against the book, as a limit or as a market order. */
+function executionChecks(o: OrderPlan, px: string | undefined, ref: number | null, view: BookView, out: Finding[]): Execution {
+  const pxN = px !== undefined ? Number(px) : null;
+  const x: Execution = { pxN, walk: null, estimate: null, tif: "Gtc", suggestedPx: px ?? null };
+  if (pxN !== null && ref !== null) x.walk = limitOrderChecks(o, px!, pxN, ref, view, out);
+  else if (pxN === null && view.book && o.sizeN > 0 && view.mid !== null) {
+    const mk = marketOrderChecks(o, view.book, view.mid, out);
+    x.tif = "Ioc";
+    x.walk = mk.walk;
+    x.estimate = mk.estimate;
+    x.suggestedPx = mk.suggestedPx;
+  }
+  if (x.walk && !x.estimate) x.estimate = { immediateFillSize: sig(x.walk.filled), avgFillPx: x.walk.avgPx ? sig(x.walk.avgPx) : null, worstPx: x.walk.worstPx };
+  return x;
+}
+
+function leverageChecks(m: Market, leverage: number | undefined, out: Finding[]): void {
+  if (m.kind === "spot" && leverage !== undefined) out.push({ check: "leverage", level: "warn", detail: "spot orders do not use leverage; it is ignored" });
+  if (m.kind !== "perp" || m.maxLeverage === null || leverage === undefined) return;
+  if (leverage > m.maxLeverage) out.push({ check: "leverage", level: "reject", detail: `${leverage}x is above ${m.label}'s maximum of ${m.maxLeverage}x` });
+  else out.push({ check: "leverage", level: "ok", detail: `${leverage}x is within the ${m.maxLeverage}x maximum` });
+}
+
+/** With an account: position, margin and balances, then margin tiers on the position after the order. */
+async function accountAndTiers(
+  ctx: SkillContext,
+  o: OrderPlan,
+  valuePx: number | null,
+  value: number | null,
+  out: Finding[],
+): Promise<{ account: Record<string, unknown> | null; exactClose: boolean }> {
+  const { m, side, sizeN, leverage, user } = o;
+  if (!user || sizeN <= 0 || valuePx === null) {
+    if (value !== null) tierCheck(m, value, leverage, out);
+    return { account: null, exactClose: false };
+  }
+  const a = await accountChecks(ctx, user, m, side, sizeN, valuePx, o.reduceOnly, leverage, out);
+  // Margin tiers apply to the position after the order.
+  const pos = a.account.position as { side: string; size: number } | null;
+  const after = pos ? Math.abs((pos.side === "short" ? -pos.size : pos.size) + (side === "buy" ? sizeN : -sizeN)) : sizeN;
+  tierCheck(m, after * valuePx, leverage ?? ((a.account.leverageSetting as { value?: number } | null)?.value ?? undefined), out);
+  return { account: a.account, exactClose: a.exactClose };
+}
+
+/** Size against the exchange's per-order caps and the market's daily volume. */
+function sizeLimits(o: OrderPlan, value: number, isMarket: boolean, out: Finding[]): void {
+  const { m, money } = o;
+  if (m.kind === "perp" && !m.dex && m.maxLeverage !== null) {
+    const cap = maxMarketOrderValue(m.maxLeverage) * (isMarket ? 1 : 10);
+    if (value > cap)
+      out.push({ check: "max-order-value", level: "reject", detail: `worth about ${money(value)}; Hyperliquid caps a ${isMarket ? "market" : "limit"} order on a ${m.maxLeverage}x market at $${sig(cap)}: split it` });
+  }
+  if (m.delisted || m.dayNtlVlm === null) return;
+  if (m.dayNtlVlm <= 0) out.push({ check: "thin-market", level: "warn", detail: `${m.label} traded nothing in the last 24 hours: any fill sets the price` });
+  else if (value >= THIN_SHARE * m.dayNtlVlm)
+    out.push({ check: "thin-market", level: "warn", detail: `the order is ${pct(value / m.dayNtlVlm)}% of ${m.label}'s 24h volume (${money(m.dayNtlVlm)}): orders this large move a thin book, which is how the JELLY and POPCAT squeezes on Hyperliquid worked` });
+}
+
+/** Rough liquidation distance for a fresh isolated position: maintenance margin is half the initial margin at max leverage. [R] */
+function liquidationEstimate(o: OrderPlan, account: Record<string, unknown> | null, valuePx: number, value: number, out: Finding[]): void {
+  const { m, side } = o;
+  const posSide = (account?.position as { side: string } | null | undefined)?.side ?? "flat";
+  const opening = !o.reduceOnly && (posSide === "flat" || posSide === (side === "buy" ? "long" : "short"));
+  const levUsed = o.leverage ?? ((account?.leverageSetting as { value?: number } | null)?.value ?? undefined);
+  if (m.kind !== "perp" || !opening || levUsed === undefined || m.maxLeverage === null) return;
+  const tier = m.marginTiers ? [...m.marginTiers].reverse().find((t) => value >= t.lowerBound) : undefined;
+  const maxLev = Math.min(m.maxLeverage, tier?.maxLeverage ?? m.maxLeverage);
+  const move = 1 / levUsed - 1 / (2 * maxLev);
+  if (move <= 0 || move >= 1) return;
+  const liqPx = side === "buy" ? valuePx * (1 - move) : valuePx * (1 + move);
+  out.push({ check: "liquidation-estimate", level: "info", detail: `at ${levUsed}x isolated, a move of ${pct(move)}% against the position (to about ${sig(liqPx)}) reaches maintenance margin; cross margin draws on the whole account instead` });
+}
+
+/** Hyperliquid's $10 minimum (10 of the quote on spot); a reduce-only order that exactly closes a position is exempt. */
+function minValueCheck(o: OrderPlan, value: number, valuePx: number, exactClose: boolean, out: Finding[]): void {
+  const { m, money, reduceOnly } = o;
+  const min = minSizeFor(MIN_ORDER_VALUE, valuePx, m.szDecimals);
+  if (value < MIN_ORDER_VALUE) {
+    if (reduceOnly && exactClose) out.push({ check: "min-value", level: "ok", detail: `worth ${money(value)}, under the 10 minimum, but allowed: it exactly closes the position with reduce-only` });
+    else
+      out.push({
+        check: "min-value",
+        level: "reject",
+        detail: `worth about ${money(value)}; Hyperliquid's minimum order is ${m.kind === "perp" ? "$10" : `10 ${m.quote}`} (size ${min} or more at this price)${reduceOnly && !o.user ? ". The one exception is a reduce-only order that exactly closes a position: pass user to check" : ""}`,
+      });
+  } else if (value < MIN_ORDER_VALUE * 1.02) out.push({ check: "min-value", level: "warn", detail: `worth ${money(value)}, just over the 10 minimum: a small price move can push it under` });
+  else out.push({ check: "min-value", level: "ok", detail: `worth about ${money(value)}` });
+}
+
+function orderSummary(verdict: Level, findings: Finding[], label: string, isMarket: boolean, suggestedPx: string | null): string {
+  const problems = findings.filter((f) => f.level === "reject" || f.level === "warn");
+  if (verdict === "reject") {
+    const rejects = problems.filter((f) => f.level === "reject");
+    return `Do not send as is: ${rejects.map((f) => f.check).join(", ")}. ${rejects[0]!.detail}.`;
+  }
+  if (verdict === "warn") return `Can be sent, but check: ${problems.map((f) => f.check).join(", ")}. ${problems[0]!.detail}.`;
+  return `Passes every check for ${label}.${isMarket && suggestedPx ? ` Send it as an IOC limit at ${suggestedPx} to cap slippage.` : ""}`;
+}
+
 export const orderCheck: SkillDef<typeof input> = {
   id: "phylax/order-check",
   agent: "phylax",
@@ -195,166 +428,28 @@ export const orderCheck: SkillDef<typeof input> = {
     const m = await resolveMarket(ctx, coin);
     const findings: Finding[] = [];
     const money = (v: number) => (m.kind === "perp" ? `$${sig(v)}` : `${sig(v)} ${m.quote}`);
-
-    // Market status.
-    if (m.delisted) findings.push({ check: "market", level: "reject", detail: `${m.label} is delisted on Hyperliquid` });
     const ref = m.markPx ?? m.midPx;
-    if (ref === null) findings.push({ check: "market", level: "reject", detail: `${m.label} has no live price right now` });
-    if (!m.delisted && ref !== null) findings.push({ check: "market", level: "ok", detail: `${m.label} is live, mark ${ref}` });
-    if (m.onlyIsolated) findings.push({ check: "margin-mode", level: "info", detail: `${m.label} trades in isolated margin only` });
-    if (m.dex)
-      findings.push({ check: "builder-dex", level: "info", detail: `${m.label} is on the builder-deployed dex "${m.dex}": its deployer sets the oracle price and can halt the market, which settles every position at the mark price` });
-    if (m.kind === "perp" && m.markPx !== null && m.oraclePx !== null && m.oraclePx > 0) {
-      const gap = Math.abs(m.markPx / m.oraclePx - 1);
-      if (gap >= MARK_ORACLE_GAP)
-        findings.push({
-          check: "mark-oracle-gap",
-          level: m.dex ? "info" : "warn",
-          detail: `the mark ${m.markPx} is ${pct(gap)}% from the oracle ${m.oraclePx}${m.dex ? " (common on builder dexes while the underlying market is closed)" : ": the market is dislocated, and margin and liquidations follow the mark"}`,
-        });
-    }
+    const isMarket = price === undefined;
 
-    // Size (lot).
-    let sz = size;
-    if (decimalsOf(size) > m.szDecimals) {
-      sz = roundSize(size, m.szDecimals);
-      findings.push({ check: "size-precision", level: "reject", detail: `size ${size} has ${decimalsOf(size)} decimals; ${m.label} allows ${m.szDecimals}${Number(sz) > 0 ? `: use ${sz}` : ""}` });
-    } else findings.push({ check: "size-precision", level: "ok", detail: `size fits ${m.szDecimals} decimals` });
-    const sizeN = Number(sz);
-    if (!(sizeN > 0)) findings.push({ check: "size-precision", level: "reject", detail: `the smallest size on ${m.label} is ${(10 ** -m.szDecimals).toFixed(m.szDecimals)}` });
+    marketStatusChecks(m, ref, findings);
+    const sz = lotCheck(size, m, findings);
+    const o: OrderPlan = { m, side, sizeN: Number(sz), reduceOnly, leverage, user, money };
+    const px = tickCheck(price, side, m, findings);
+    const view = await readBook(ctx, m, ref, o.sizeN, findings);
+    const x = executionChecks(o, px, ref, view, findings);
 
-    // Price (tick).
-    let px = price;
-    if (price !== undefined) {
-      const pc = checkPrice(price, m.szDecimals, m.maxDecimals);
-      if (!pc.ok) {
-        // Round toward the passive side, so the fix never makes the order more aggressive.
-        px = roundPrice(Number(price), m.szDecimals, m.maxDecimals, side === "buy" ? "down" : "up");
-        findings.push({ check: "price-tick", level: "reject", detail: `${pc.reason}: Hyperliquid rejects it; use ${px}` });
-      } else findings.push({ check: "price-tick", level: "ok", detail: `price fits the tick rules (${pc.sigFigs} significant figures, ${pc.decimals} of ${pc.maxDecimals} decimals allowed)` });
-    }
+    const valuePx = x.pxN ?? x.walk?.avgPx ?? ref;
+    const value = valuePx !== null ? o.sizeN * valuePx : null;
 
-    // Book.
-    const rawBook = ref !== null && sizeN > 0 ? await ctx.chains.hlInfo<L2Book>({ type: "l2Book", coin: m.coin }).catch(() => null) : null;
-    const book = isBook(rawBook) ? rawBook : null;
-    const bestBid = num(book?.levels[0][0]?.px);
-    const bestAsk = num(book?.levels[1][0]?.px);
-    const mid = m.midPx ?? (bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : ref);
-    if (ref !== null && sizeN > 0 && !book) findings.push({ check: "book", level: "warn", detail: "could not read the order book; depth and slippage were not checked" });
-
-    let walk: BookWalk | null = null;
-    let estimate: Record<string, unknown> | null = null;
-    let tif: "Gtc" | "Ioc" = "Gtc";
-    let suggestedPx: string | null = px ?? null;
-    const pxN = px !== undefined ? Number(px) : null;
-
-    if (pxN !== null && ref !== null) {
-      const dev = (pxN - ref) / ref;
-      const aggressive = side === "buy" ? dev > 0 : dev < 0;
-      const ratio = pxN / ref;
-      if (ratio >= DECIMAL_SLIP || ratio <= 1 / DECIMAL_SLIP) findings.push({ check: "price-distance", level: "reject", detail: `limit ${px} is ${sig(ratio, 3)}x the mark ${ref}: looks like a misplaced decimal point` });
-      else if (aggressive && Math.abs(dev) >= AGGRESSIVE_REJECT) findings.push({ check: "price-distance", level: "reject", detail: `limit ${px} is ${pct(Math.abs(dev))}% ${side === "buy" ? "above" : "below"} the mark ${ref}: a fat-finger price that would sweep the book` });
-      else if (aggressive && Math.abs(dev) >= AGGRESSIVE_WARN) findings.push({ check: "price-distance", level: "warn", detail: `limit ${px} is ${pct(Math.abs(dev))}% ${side === "buy" ? "above" : "below"} the mark ${ref}` });
-      else if (!aggressive && Math.abs(dev) >= PASSIVE_WARN) findings.push({ check: "price-distance", level: "warn", detail: `limit ${px} is ${pct(Math.abs(dev))}% ${side === "buy" ? "below" : "above"} the mark ${ref}: it will likely rest unfilled` });
-      else findings.push({ check: "price-distance", level: "ok", detail: `limit is ${pct(Math.abs(dev))}% ${dev >= 0 ? "above" : "below"} the mark` });
-      if (m.oraclePx !== null) {
-        const od = Math.abs(pxN - m.oraclePx) / m.oraclePx;
-        if (od >= AGGRESSIVE_REJECT && Math.abs(dev) < AGGRESSIVE_REJECT) findings.push({ check: "oracle-distance", level: "warn", detail: `limit is ${pct(od)}% from the oracle price ${m.oraclePx}; Hyperliquid rejects orders priced too far from the oracle` });
-      }
-      const crosses = side === "buy" ? bestAsk !== null && pxN >= bestAsk : bestBid !== null && pxN <= bestBid;
-      if (book && crosses) {
-        walk = walkBook(book, side, sizeN, pxN);
-        findings.push({
-          check: "crosses-book",
-          level: "info",
-          detail: `the limit crosses the ${side === "buy" ? "best ask" : "best bid"} (${side === "buy" ? bestAsk : bestBid}): about ${sig(walk.filled)} of ${sig(sizeN)} fills at once as a taker${walk.avgPx ? ` at an average ${sig(walk.avgPx)}` : ""}${walk.filled < sizeN - 1e-12 ? ", the rest rests on the book" : ""}. Use post-only (Alo) if you meant to be a maker`,
-        });
-      }
-    } else if (pxN === null && book && sizeN > 0 && mid !== null) {
-      // Market order: Hyperliquid has no true market order; front-ends send an aggressive IOC limit.
-      tif = "Ioc";
-      walk = walkBook(book, side, sizeN);
-      if (walk.filled === 0) findings.push({ check: "liquidity", level: "reject", detail: "no resting orders on that side of the book: a market order would not fill" });
-      else {
-        const slip = Math.abs((walk.avgPx! - mid) / mid);
-        const worstSlip = Math.abs((walk.worstPx! - mid) / mid);
-        if (walk.exhausted) findings.push({ check: "liquidity", level: "warn", detail: `the visible book (${walk.levelsUsed} levels) holds only ${sig(walk.filled)} of ${sig(sizeN)}; the rest would fill further away or not at all` });
-        else findings.push({ check: "liquidity", level: "ok", detail: `the visible book fills the whole size within ${walk.levelsUsed} level${walk.levelsUsed === 1 ? "" : "s"}` });
-        const level = slip >= SLIPPAGE_REJECT ? "reject" : slip >= SLIPPAGE_WARN ? "warn" : "ok";
-        findings.push({ check: "slippage", level, detail: `average fill about ${sig(walk.avgPx!)}, ${pct(slip)}% from mid ${sig(mid)} (last level ${pct(worstSlip)}% away)${level === "reject" ? ": split the order or use a limit" : ""}` });
-        // A protective IOC limit at the last level needed: it fills the visible depth and caps the slippage there.
-        suggestedPx = roundPrice(walk.worstPx!, m.szDecimals, m.maxDecimals, side === "buy" ? "up" : "down");
-      }
-      estimate = { avgFillPx: sig(walk.avgPx ?? 0), worstPx: walk.worstPx, slippagePct: walk.avgPx ? pct(Math.abs((walk.avgPx - mid) / mid)) : null, filledSize: sig(walk.filled), bookExhausted: walk.exhausted };
-    }
-    if (walk && !estimate) estimate = { immediateFillSize: sig(walk.filled), avgFillPx: walk.avgPx ? sig(walk.avgPx) : null, worstPx: walk.worstPx };
-
-    // Value (min notional).
-    const valuePx = pxN ?? walk?.avgPx ?? ref;
-    const value = valuePx !== null ? sizeN * valuePx : null;
-
-    // Leverage limits.
-    if (m.kind === "spot" && leverage !== undefined) findings.push({ check: "leverage", level: "warn", detail: "spot orders do not use leverage; it is ignored" });
-    if (m.kind === "perp" && m.maxLeverage !== null) {
-      if (leverage !== undefined && leverage > m.maxLeverage) findings.push({ check: "leverage", level: "reject", detail: `${leverage}x is above ${m.label}'s maximum of ${m.maxLeverage}x` });
-      else if (leverage !== undefined) findings.push({ check: "leverage", level: "ok", detail: `${leverage}x is within the ${m.maxLeverage}x maximum` });
-    }
-
-    // Account.
-    let account: Record<string, unknown> | null = null;
-    let exactClose = false;
-    if (user && sizeN > 0 && valuePx !== null) {
-      const a = await accountChecks(ctx, user, m, side, sizeN, valuePx, reduceOnly, leverage, findings);
-      account = a.account;
-      exactClose = a.exactClose;
-      // Margin tiers apply to the position after the order.
-      const pos = a.account.position as { side: string; size: number } | null;
-      const after = pos ? Math.abs((pos.side === "short" ? -pos.size : pos.size) + (side === "buy" ? sizeN : -sizeN)) : sizeN;
-      tierCheck(m, after * valuePx, leverage ?? ((a.account.leverageSetting as { value?: number } | null)?.value ?? undefined), findings);
-    } else if (value !== null) tierCheck(m, value, leverage, findings);
-
-    // Size against the exchange's per-order caps and the market's daily volume.
-    if (value !== null && sizeN > 0) {
-      if (m.kind === "perp" && !m.dex && m.maxLeverage !== null) {
-        const cap = maxMarketOrderValue(m.maxLeverage) * (price === undefined ? 1 : 10);
-        if (value > cap)
-          findings.push({ check: "max-order-value", level: "reject", detail: `worth about ${money(value)}; Hyperliquid caps a ${price === undefined ? "market" : "limit"} order on a ${m.maxLeverage}x market at $${sig(cap)}: split it` });
-      }
-      if (!m.delisted && m.dayNtlVlm !== null) {
-        if (m.dayNtlVlm <= 0) findings.push({ check: "thin-market", level: "warn", detail: `${m.label} traded nothing in the last 24 hours: any fill sets the price` });
-        else if (value >= THIN_SHARE * m.dayNtlVlm)
-          findings.push({ check: "thin-market", level: "warn", detail: `the order is ${pct(value / m.dayNtlVlm)}% of ${m.label}'s 24h volume (${money(m.dayNtlVlm)}): orders this large move a thin book, which is how the JELLY and POPCAT squeezes on Hyperliquid worked` });
-      }
-    }
-
-    // Rough liquidation distance for a fresh isolated position: maintenance margin is half the initial margin at max leverage. [R]
-    const posSide = (account?.position as { side: string } | null | undefined)?.side ?? "flat";
-    const opening = !reduceOnly && (posSide === "flat" || posSide === (side === "buy" ? "long" : "short"));
-    const levUsed = leverage ?? ((account?.leverageSetting as { value?: number } | null)?.value ?? undefined);
-    if (m.kind === "perp" && opening && levUsed !== undefined && valuePx !== null && value !== null && m.maxLeverage !== null) {
-      const tier = m.marginTiers ? [...m.marginTiers].reverse().find((t) => value >= t.lowerBound) : undefined;
-      const maxLev = Math.min(m.maxLeverage, tier?.maxLeverage ?? m.maxLeverage);
-      const move = 1 / levUsed - 1 / (2 * maxLev);
-      if (move > 0 && move < 1) {
-        const liqPx = side === "buy" ? valuePx * (1 - move) : valuePx * (1 + move);
-        findings.push({ check: "liquidation-estimate", level: "info", detail: `at ${levUsed}x isolated, a move of ${pct(move)}% against the position (to about ${sig(liqPx)}) reaches maintenance margin; cross margin draws on the whole account instead` });
-      }
-    }
-
-    if (user && sizeN > 0) await limitChecks(ctx, user, m, reduceOnly, findings);
-
-    if (value !== null && sizeN > 0) {
-      const min = minSizeFor(MIN_ORDER_VALUE, valuePx!, m.szDecimals);
-      if (value < MIN_ORDER_VALUE) {
-        if (reduceOnly && exactClose) findings.push({ check: "min-value", level: "ok", detail: `worth ${money(value)}, under the 10 minimum, but allowed: it exactly closes the position with reduce-only` });
-        else findings.push({ check: "min-value", level: "reject", detail: `worth about ${money(value)}; Hyperliquid's minimum order is ${m.kind === "perp" ? "$10" : `10 ${m.quote}`} (size ${min} or more at this price)${reduceOnly && !user ? ". The one exception is a reduce-only order that exactly closes a position: pass user to check" : ""}` });
-      } else if (value < MIN_ORDER_VALUE * 1.02) findings.push({ check: "min-value", level: "warn", detail: `worth ${money(value)}, just over the 10 minimum: a small price move can push it under` });
-      else findings.push({ check: "min-value", level: "ok", detail: `worth about ${money(value)}` });
-    }
+    leverageChecks(m, leverage, findings);
+    const { account, exactClose } = await accountAndTiers(ctx, o, valuePx, value, findings);
+    if (value !== null && o.sizeN > 0) sizeLimits(o, value, isMarket, findings);
+    if (valuePx !== null && value !== null) liquidationEstimate(o, account, valuePx, value, findings);
+    if (user && o.sizeN > 0) await limitChecks(ctx, user, m, reduceOnly, findings);
+    if (value !== null && o.sizeN > 0) minValueCheck(o, value, valuePx!, exactClose, findings);
 
     const verdict = worst(findings);
-    const problems = findings.filter((f) => f.level === "reject" || f.level === "warn");
-    const normalized = sizeN > 0 ? { coin: m.coin, side, size: sz, price: suggestedPx, tif, reduceOnly, valueUsd: value !== null ? sig(value) : null } : null;
+    const normalized = o.sizeN > 0 ? { coin: m.coin, side, size: sz, price: x.suggestedPx, tif: x.tif, reduceOnly, valueUsd: value !== null ? sig(value) : null } : null;
     return {
       market: {
         coin: m.coin,
@@ -368,22 +463,17 @@ export const orderCheck: SkillDef<typeof input> = {
         markPx: m.markPx,
         oraclePx: m.oraclePx,
         midPx: m.midPx,
-        bestBid,
-        bestAsk,
+        bestBid: view.bestBid,
+        bestAsk: view.bestAsk,
       },
-      order: { side, size, price: price ?? null, type: price === undefined ? "market" : "limit", reduceOnly, leverage: leverage ?? null },
+      order: { side, size, price: price ?? null, type: isMarket ? "market" : "limit", reduceOnly, leverage: leverage ?? null },
       verdict,
       normalized,
-      estimate,
+      estimate: x.estimate,
       account,
       findings,
-      reading: orderReading({ verdict, side, size, price, label: m.label, value, money, findings, normalized, estimate }),
-      summary:
-        verdict === "reject"
-          ? `Do not send as is: ${problems.filter((f) => f.level === "reject").map((f) => f.check).join(", ")}. ${problems.find((f) => f.level === "reject")!.detail}.`
-          : verdict === "warn"
-            ? `Can be sent, but check: ${problems.map((f) => f.check).join(", ")}. ${problems[0]!.detail}.`
-            : `Passes every check for ${m.label}.${price === undefined && suggestedPx ? ` Send it as an IOC limit at ${suggestedPx} to cap slippage.` : ""}`,
+      reading: orderReading({ verdict, side, size, price, label: m.label, value, money, findings, normalized, estimate: x.estimate }),
+      summary: orderSummary(verdict, findings, m.label, isMarket, x.suggestedPx),
     };
   },
 };

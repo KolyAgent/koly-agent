@@ -1,2 +1,6 @@
 * text=auto eol=lf
 *.png binary
+# Vendored and generated files: kept out of language stats and diffs.
+contracts/lib/** linguist-vendored
+apps/web/lib/samples.json linguist-generated
+package-lock.json linguist-generated -diff

@@ -1,6 +1,16 @@
 {
   "name": "koly",
+  "description": "Koly Agent: pay-per-call checks and market readings for trading agents, paid in HYPE over x402.",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KolyAgent/koly-agent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KolyAgent/koly-agent/issues"
+  },
+  "homepage": "https://kolyagent.com",
+  "license": "MIT",
   "type": "module",
   "workspaces": [
     "packages/*",
@@ -21,6 +31,7 @@
     "lint": "eslint .",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm test --workspaces --if-present",
+    "coverage": "npm run coverage --workspaces --if-present",
     "check": "npm run lint && npm run typecheck && npm test"
   },
   "devDependencies": {

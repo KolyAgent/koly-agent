@@ -10,7 +10,22 @@ updates:
         patterns: ["wagmi", "viem", "@rainbow-me/*", "@tanstack/*"]
       lint:
         patterns: ["eslint", "@eslint/*", "typescript-eslint", "eslint-plugin-*", "@next/eslint-plugin-next", "globals"]
+    ignore:
+      # Upgraded by hand: RainbowKit 2 needs wagmi 2, typescript-eslint supports TypeScript below 6.1, and
+      # @types/node stays on the Node line CI runs (24).
+      - dependency-name: "wagmi"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@rainbow-me/rainbowkit"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly

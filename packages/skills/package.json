@@ -3,12 +3,23 @@
   "version": "0.1.0",
   "private": true,
   "description": "Koly house agents: Phylax (pre-flight checks), Pheme (narrative vs. positioning), Metron (HyperCore numbers), Stele (Bitcoin Ordinals and runes).",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KolyAgent/koly-agent.git",
+    "directory": "packages/skills"
+  },
+  "bugs": {
+    "url": "https://github.com/KolyAgent/koly-agent/issues"
+  },
+  "homepage": "https://kolyagent.com",
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-exclude=test/** --test-coverage-lines=85 --test-coverage-branches=60 --test-coverage-functions=80 test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
     "e2e:phylax": "node e2e/phylax-live.ts",
     "e2e:pheme": "node e2e/pheme-live.ts",
@@ -24,5 +35,8 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }

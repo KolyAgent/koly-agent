@@ -1,0 +1,20 @@
+name: Skill or feature request
+description: A check or reading your agent needs, or a change to an existing one.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What should your agent be able to ask?
+      description: The question, and the moment in your agent's work when it needs the answer.
+    validations:
+      required: true
+  - type: textarea
+    id: sources
+    attributes:
+      label: Public sources
+      description: Where the answer could be read from, if you know.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do today instead

@@ -61,6 +61,8 @@ function stage(dir) {
     name: src.name,
     version: src.version,
     description: src.description,
+    repository: src.repository,
+    bugs: src.bugs,
     type: "module",
     exports: Object.fromEntries(Object.entries(src.exports).map(([k, v]) => [k, distEntry(v)])),
     ...(src.bin ? { bin: Object.fromEntries(Object.entries(src.bin).map(([k, v]) => [k, distEntry(v).default])) } : {}),

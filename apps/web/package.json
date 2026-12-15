@@ -2,12 +2,23 @@
   "name": "@kolyagent/web",
   "version": "0.1.0",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KolyAgent/koly-agent.git",
+    "directory": "apps/web"
+  },
+  "bugs": {
+    "url": "https://github.com/KolyAgent/koly-agent/issues"
+  },
+  "homepage": "https://kolyagent.com",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
     "test": "node --test server/test/*.test.ts",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-include=server/** --test-coverage-include=lib/** --test-coverage-exclude=server/test/** --test-coverage-lines=85 --test-coverage-branches=60 --test-coverage-functions=80 server/test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
@@ -28,5 +39,8 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }

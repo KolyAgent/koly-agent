@@ -1,0 +1,34 @@
+name: Bug report
+description: Something on the site, the API, the SDK or a skill does not work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a security problem, do not open an issue: report it privately as described in SECURITY.md.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where
+      options: [Website, HTTP API, TypeScript SDK, MCP server, A skill, Payments or refunds, Contracts]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to reproduce
+      description: The request, input or page, and the steps. Leave out private keys and signatures.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or URL
+      description: SDK version, commit, or the page you were on.

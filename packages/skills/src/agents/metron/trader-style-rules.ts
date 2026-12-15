@@ -285,41 +285,102 @@ export function momentumCoins(fills: FillRaw[], limit = 3): string[] {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The profile
+// The profile: one pass over the fills, then one helper per group of measures.
 
-export function profile(fills: FillRaw[], startTime: number, endTime: number, extras: Extras = {}) {
-  const sorted = [...fills].sort((a, b) => a.time - b.time); // stable: ties keep the API's order
-  const user = extras.user;
+interface CoinTally {
+  fills: number;
+  notionalUsd: number;
+  realizedPnlUsd: number;
+}
 
-  let realized = 0;
-  let feesUsd = 0;
-  const otherFees = new Map<string, number>();
-  let volume = 0;
-  let makerVolume = 0;
-  let makerFills = 0;
-  let twapFills = 0;
-  let openLong = 0;
-  let openShort = 0;
-  let closing = 0;
-  let wins = 0;
-  let bestFill = 0;
-  let worstFill = 0;
-  let grossWinsFills = 0;
-  const coins = new Map<string, { fills: number; notionalUsd: number; realizedPnlUsd: number }>();
-  const hours = new Array<number>(24).fill(0);
-  const daysActive = new Set<string>();
-  const orders = new Map<number, { time: number; coin: string; sz: number; cloid: boolean }>();
-  const makerBuckets = new Map<string, number>(); // coin|hour -> side bits
-  const liqSelf: FillRaw[] = [];
-  let liqCounterparty = 0;
-  // Running realized PnL for the drawdown, and gross perp exposure for leverage.
+interface OrderTally {
+  time: number;
+  coin: string;
+  sz: number;
+  cloid: boolean;
+}
+
+/** Everything the profile needs from a single pass over the fills, oldest first. */
+interface FillTally {
+  realized: number;
+  feesUsd: number;
+  otherFees: Map<string, number>;
+  volume: number;
+  makerVolume: number;
+  makerFills: number;
+  twapFills: number;
+  openLong: number;
+  openShort: number;
+  closing: number;
+  wins: number;
+  bestFill: number;
+  worstFill: number;
+  grossWinsFills: number;
+  coins: Map<string, CoinTally>;
+  hours: number[];
+  daysActive: Set<string>;
+  orders: Map<number, OrderTally>;
+  /** coin|hour -> bit 1 for a maker buy, bit 2 for a maker sell. */
+  makerBuckets: Map<string, number>;
+  liqSelf: FillRaw[];
+  liqCounterparty: number;
+  maxDrawdown: number;
+  leverages: number[];
+}
+
+/** Gross perp exposure over account value after each perp fill, for the leverage measures. */
+function leverageTracker(accountValue: [number, number][] | null) {
+  const positions = new Map<string, { size: number; px: number }>();
+  const levs: number[] = [];
+  let idx = 0;
+  return {
+    levs,
+    add(f: FillRaw, px: number) {
+      const s0 = num(f.startPosition);
+      if (s0 !== null) positions.set(f.coin, { size: s0 + signedSize(f), px });
+      if (!accountValue?.length) return;
+      while (idx + 1 < accountValue.length && accountValue[idx + 1]![0] <= f.time) idx++;
+      // Portfolio points are hours apart and deposits or liquidations move them; the larger of the two points
+      // around the fill keeps the ratio a lower bound.
+      const value = Math.max(accountValue[idx]![1], accountValue[Math.min(idx + 1, accountValue.length - 1)]![1]);
+      if (value <= 0) return;
+      let gross = 0;
+      for (const p of positions.values()) gross += Math.abs(p.size) * p.px;
+      levs.push(gross / value);
+    },
+  };
+}
+
+function tallyFills(sorted: FillRaw[], user: string | undefined, accountValue: [number, number][] | null): FillTally {
+  const t: FillTally = {
+    realized: 0,
+    feesUsd: 0,
+    otherFees: new Map(),
+    volume: 0,
+    makerVolume: 0,
+    makerFills: 0,
+    twapFills: 0,
+    openLong: 0,
+    openShort: 0,
+    closing: 0,
+    wins: 0,
+    bestFill: 0,
+    worstFill: 0,
+    grossWinsFills: 0,
+    coins: new Map(),
+    hours: new Array<number>(24).fill(0),
+    daysActive: new Set(),
+    orders: new Map(),
+    makerBuckets: new Map(),
+    liqSelf: [],
+    liqCounterparty: 0,
+    maxDrawdown: 0,
+    leverages: [],
+  };
+  // Running realized PnL net of stablecoin fees, for the drawdown.
   let cum = 0;
   let peak = 0;
-  let maxDd = 0;
-  const pos = new Map<string, { size: number; px: number }>();
-  const levs: number[] = [];
-  const av = extras.accountValue ?? null;
-  let avIdx = 0;
+  const leverage = leverageTracker(accountValue);
 
   for (const f of sorted) {
     const px = num(f.px) ?? 0;
@@ -327,93 +388,82 @@ export function profile(fills: FillRaw[], startTime: number, endTime: number, ex
     const ntl = px * sz;
     const pnl = num(f.closedPnl) ?? 0;
     const fee = num(f.fee) ?? 0;
-    volume += ntl;
-    realized += pnl;
-    if (STABLES.has(f.feeToken)) feesUsd += fee;
-    else otherFees.set(f.feeToken, (otherFees.get(f.feeToken) ?? 0) + fee);
+    t.volume += ntl;
+    t.realized += pnl;
+    if (STABLES.has(f.feeToken)) t.feesUsd += fee;
+    else t.otherFees.set(f.feeToken, (t.otherFees.get(f.feeToken) ?? 0) + fee);
     if (!f.crossed) {
-      makerVolume += ntl;
-      makerFills++;
+      t.makerVolume += ntl;
+      t.makerFills++;
       const key = `${f.coin}|${Math.floor(f.time / HOUR)}`;
-      makerBuckets.set(key, (makerBuckets.get(key) ?? 0) | (f.side === "B" ? 1 : 2));
+      t.makerBuckets.set(key, (t.makerBuckets.get(key) ?? 0) | (f.side === "B" ? 1 : 2));
     }
-    if (f.twapId !== undefined && f.twapId !== null) twapFills++;
-    if (f.dir === "Open Long" || f.dir === "Short > Long" || f.dir === "Buy") openLong += ntl;
-    if (f.dir === "Open Short" || f.dir === "Long > Short") openShort += ntl;
+    if (f.twapId !== undefined && f.twapId !== null) t.twapFills++;
+    if (f.dir === "Open Long" || f.dir === "Short > Long" || f.dir === "Buy") t.openLong += ntl;
+    if (f.dir === "Open Short" || f.dir === "Long > Short") t.openShort += ntl;
     if (isClosing(f)) {
-      closing++;
-      if (pnl > 0) wins++;
+      t.closing++;
+      if (pnl > 0) t.wins++;
     }
-    if (pnl > 0) grossWinsFills += pnl;
-    if (selfLiquidated(f, user)) liqSelf.push(f);
-    else if (liquidationOf(f)) liqCounterparty++;
-    if (pnl > bestFill) bestFill = pnl;
-    if (pnl < worstFill) worstFill = pnl;
-    const c = coins.get(f.coin) ?? { fills: 0, notionalUsd: 0, realizedPnlUsd: 0 };
+    if (pnl > 0) t.grossWinsFills += pnl;
+    if (selfLiquidated(f, user)) t.liqSelf.push(f);
+    else if (liquidationOf(f)) t.liqCounterparty++;
+    if (pnl > t.bestFill) t.bestFill = pnl;
+    if (pnl < t.worstFill) t.worstFill = pnl;
+    const c = t.coins.get(f.coin) ?? { fills: 0, notionalUsd: 0, realizedPnlUsd: 0 };
     c.fills++;
     c.notionalUsd += ntl;
     c.realizedPnlUsd += pnl;
-    coins.set(f.coin, c);
+    t.coins.set(f.coin, c);
     const d = new Date(f.time);
-    hours[d.getUTCHours()]!++;
-    daysActive.add(d.toISOString().slice(0, 10));
-    const o = orders.get(f.oid);
+    t.hours[d.getUTCHours()]!++;
+    t.daysActive.add(d.toISOString().slice(0, 10));
+    const o = t.orders.get(f.oid);
     if (o) o.sz += sz;
-    else orders.set(f.oid, { time: f.time, coin: f.coin, sz, cloid: typeof f.cloid === "string" && f.cloid.length > 0 });
+    else t.orders.set(f.oid, { time: f.time, coin: f.coin, sz, cloid: typeof f.cloid === "string" && f.cloid.length > 0 });
 
     cum += pnl - stableFee(f);
     if (cum > peak) peak = cum;
-    if (peak - cum > maxDd) maxDd = peak - cum;
+    if (peak - cum > t.maxDrawdown) t.maxDrawdown = peak - cum;
 
-    if (isPerpFill(f)) {
-      const s0 = num(f.startPosition);
-      if (s0 !== null) pos.set(f.coin, { size: s0 + signedSize(f), px });
-      if (av && av.length) {
-        while (avIdx + 1 < av.length && av[avIdx + 1]![0] <= f.time) avIdx++;
-        // Portfolio points are hours apart and deposits or liquidations move them; the larger of the two points
-        // around the fill keeps the ratio a lower bound.
-        const value = Math.max(av[avIdx]![1], av[Math.min(avIdx + 1, av.length - 1)]![1]);
-        if (value > 0) {
-          let gross = 0;
-          for (const p of pos.values()) gross += Math.abs(p.size) * p.px;
-          levs.push(gross / value);
-        }
-      }
-    }
+    if (isPerpFill(f)) leverage.add(f, px);
   }
+  t.leverages = leverage.levs;
+  return t;
+}
 
-  const n = sorted.length;
-  const opened = openLong + openShort;
-  const longPct = opened > 0 ? (openLong / opened) * 100 : null;
-  const bias = longPct === null ? "unknown" : longPct >= 65 ? "long-biased" : longPct <= 35 ? "short-biased" : "balanced";
-  const perActiveDay = daysActive.size ? n / daysActive.size : 0;
-
-  // Round trips and their outcomes.
-  const { trips, entries, openAtEnd } = buildTrips(sorted, user);
-  const holds = trips.map((t) => t.holdMs);
-  const medHold = median(holds);
+/** Wins, losses and holding times of closed round trips. */
+function tripOutcomes(trips: Trip[]) {
   const winTrips = trips.filter((t) => t.net > 0);
   const lossTrips = trips.filter((t) => t.net < 0);
   const sumWin = winTrips.reduce((s, t) => s + t.net, 0);
   const sumLoss = -lossTrips.reduce((s, t) => s + t.net, 0);
-  const avgWin = winTrips.length ? sumWin / winTrips.length : null;
-  const avgLoss = lossTrips.length ? sumLoss / lossTrips.length : null;
   let streak = 0;
   let maxStreak = 0;
   for (const t of [...trips].sort((a, b) => a.closeTime - b.closeTime)) {
     streak = t.net < 0 ? streak + 1 : 0;
     if (streak > maxStreak) maxStreak = streak;
   }
-  const medWinHold = median(winTrips.map((t) => t.holdMs));
-  const medLossHold = median(lossTrips.map((t) => t.holdMs));
+  const medHold = median(trips.map((t) => t.holdMs));
   const band = horizonBand(medHold);
-  const inBand = band ? trips.filter((t) => t.holdMs >= band.lo && t.holdMs < band.hi).length : 0;
+  return {
+    winTrips,
+    lossTrips,
+    sumWin,
+    sumLoss,
+    avgWin: winTrips.length ? sumWin / winTrips.length : null,
+    avgLoss: lossTrips.length ? sumLoss / lossTrips.length : null,
+    maxStreak,
+    medHold,
+    medWinHold: median(winTrips.map((t) => t.holdMs)),
+    medLossHold: median(lossTrips.map((t) => t.holdMs)),
+    band,
+    inBand: band ? trips.filter((t) => t.holdMs >= band.lo && t.holdMs < band.hi).length : 0,
+  };
+}
 
-  // Averaging down.
-  const underwaterTrips = trips.filter((t) => t.underwaterAdds > 0);
-  const addRatios = underwaterTrips.map((t) => t.maxUnderwaterAddRatio).filter((x): x is number => x !== null);
-
-  // Size and speed of the next position after a losing vs a winning one.
+/** Size and speed of the next position after a losing vs a winning one. */
+function afterOutcome(trips: Trip[]) {
   const byClose = [...trips].sort((a, b) => a.closeTime - b.closeTime);
   const afterLoss: { size: number; gap: number }[] = [];
   const afterWin: { size: number; gap: number }[] = [];
@@ -430,9 +480,19 @@ export function profile(fills: FillRaw[], startTime: number, endTime: number, ex
   const sizeAfterWin = median(afterWin.map((r) => r.size));
   const gapAfterLoss = median(afterLoss.map((r) => r.gap));
   const gapAfterWin = median(afterWin.map((r) => r.gap));
+  return {
+    nextAfterLoss: afterLoss.length,
+    nextAfterWin: afterWin.length,
+    medianEntryAfterLossUsd: fixed(sizeAfterLoss, 0),
+    medianEntryAfterWinUsd: fixed(sizeAfterWin, 0),
+    sizeAfterLossVsWin: ratio(sizeAfterLoss, sizeAfterWin),
+    medianMinutesToNextAfterLoss: gapAfterLoss === null ? null : fixed(gapAfterLoss / MIN, 1),
+    medianMinutesToNextAfterWin: gapAfterWin === null ? null : fixed(gapAfterWin / MIN, 1),
+  };
+}
 
-  // Execution and automation fingerprints, over orders (one order can fill many times).
-  const orderList = [...orders.values()];
+/** When orders are placed: active hours, how evenly spread, the nightly pause and how regular the gaps are. */
+function orderTiming(orderList: OrderTally[], startTime: number, endTime: number) {
   const orderTimes = orderList.map((o) => o.time).sort((a, b) => a - b);
   const orderHours = new Array<number>(24).fill(0);
   for (const t of orderTimes) orderHours[new Date(t).getUTCHours()]!++;
@@ -453,14 +513,24 @@ export function profile(fills: FillRaw[], startTime: number, endTime: number, ex
     sleepGaps.push(g);
   }
   const sleepGap = median(sleepGaps);
+  return {
+    activeUtcHours: orderHours.filter((h) => h > 0).length,
+    hourEntropy: fixed(entropyNorm, 2),
+    medianSleepGapHours: sleepGap === null ? null : fixed(sleepGap / HOUR, 1),
+    orderGapCv: fixed(gapCv, 2),
+  };
+}
+
+/** Share of orders, per coin with five or more, that repeat that coin's most common size: a sign of automation. */
+function repeatedSizes(orderList: OrderTally[]): { hits: number; base: number } {
   const byCoin = new Map<string, number[]>();
   for (const o of orderList) {
     const list = byCoin.get(o.coin);
     if (list) list.push(o.sz);
     else byCoin.set(o.coin, [o.sz]);
   }
-  let repeatHits = 0;
-  let repeatBase = 0;
+  let hits = 0;
+  let base = 0;
   for (const sizes of byCoin.values()) {
     if (sizes.length < 5) continue;
     const counts = new Map<string, number>();
@@ -468,120 +538,151 @@ export function profile(fills: FillRaw[], startTime: number, endTime: number, ex
       const k = s.toPrecision(8);
       counts.set(k, (counts.get(k) ?? 0) + 1);
     }
-    repeatHits += Math.max(...counts.values());
-    repeatBase += sizes.length;
+    hits += Math.max(...counts.values());
+    base += sizes.length;
   }
-  const makerBucketCount = makerBuckets.size;
-  const twoSided = [...makerBuckets.values()].filter((b) => b === 3).length;
+  return { hits, base };
+}
 
-  // Concentration.
-  const coinRows = [...coins.entries()].sort((a, b) => b[1].notionalUsd - a[1].notionalUsd || a[0].localeCompare(b[0]));
+/** This account's liquidation fills on one coin less than 10 minutes apart count as one event. */
+function liquidationEvents(liqSelf: FillRaw[]): number {
+  let events = 0;
+  const last = new Map<string, number>();
+  for (const f of liqSelf) {
+    const prev = last.get(f.coin);
+    if (prev === undefined || f.time - prev > 10 * MIN) events++;
+    last.set(f.coin, f.time);
+  }
+  return events;
+}
+
+/** Index of the last hourly candle closed by `time`, or -1. */
+function lastClosedCandle(cs: { t: number }[], time: number): number {
+  let lo = 0;
+  let hi = cs.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cs[mid]!.t + HOUR <= time) {
+      idx = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return idx;
+}
+
+/** Did positions open in the direction of the coin's last 24 h move? */
+function momentum(entries: Entry[], candles: Extras["candles"]): { aligned: number; counted: number } {
+  let aligned = 0;
+  let counted = 0;
+  if (!candles) return { aligned, counted };
+  for (const e of entries) {
+    const cs = candles.get(e.coin);
+    if (!cs || cs.length < 26) continue;
+    const idx = lastClosedCandle(cs, e.time);
+    if (idx < 24) continue;
+    const ret = (cs[idx]!.c / cs[idx - 24]!.c - 1) * 100;
+    if (!Number.isFinite(ret) || Math.abs(ret) < RULES.momentumFlatPct) continue;
+    counted++;
+    if (Math.sign(ret) === e.side) aligned++;
+  }
+  return { aligned, counted };
+}
+
+const holdUnits = (ms: number | null) =>
+  ms === null ? { minutes: null, hours: null, days: null } : { minutes: fixed(ms / MIN, 1), hours: fixed(ms / HOUR, 2), days: fixed(ms / DAY, 2) };
+
+function windowOf(sorted: FillRaw[], startTime: number, endTime: number) {
+  const first = sorted[0]?.time;
+  const last = sorted[sorted.length - 1]?.time;
+  const has = first !== undefined && last !== undefined;
+  return {
+    requestedFrom: new Date(startTime).toISOString(),
+    to: new Date(endTime).toISOString(),
+    firstFill: has ? new Date(first).toISOString() : null,
+    lastFill: has ? new Date(last).toISOString() : null,
+    coveredHours: has ? fixed((last - first) / HOUR, 1) : null,
+    coveredDays: has ? fixed((last - first) / DAY, 1) : null,
+  };
+}
+
+export function profile(fills: FillRaw[], startTime: number, endTime: number, extras: Extras = {}) {
+  const sorted = [...fills].sort((a, b) => a.time - b.time); // stable: ties keep the API's order
+  const t = tallyFills(sorted, extras.user, extras.accountValue ?? null);
+  const n = sorted.length;
+  const volume = t.volume;
+
+  const opened = t.openLong + t.openShort;
+  const longPct = opened > 0 ? (t.openLong / opened) * 100 : null;
+  const bias = longPct === null ? "unknown" : longPct >= 65 ? "long-biased" : longPct <= 35 ? "short-biased" : "balanced";
+
+  const { trips, entries, openAtEnd } = buildTrips(sorted, extras.user);
+  const out = tripOutcomes(trips);
+  const med = holdUnits(out.medHold);
+  const underwaterTrips = trips.filter((tr) => tr.underwaterAdds > 0);
+  const addRatios = underwaterTrips.map((tr) => tr.maxUnderwaterAddRatio).filter((x): x is number => x !== null);
+
+  const orderList = [...t.orders.values()];
+  const repeats = repeatedSizes(orderList);
+  const twoSided = [...t.makerBuckets.values()].filter((b) => b === 3).length;
+
+  const coinRows = [...t.coins.entries()].sort((a, b) => b[1].notionalUsd - a[1].notionalUsd || a[0].localeCompare(b[0]));
   const hhi = volume > 0 ? coinRows.reduce((s, [, c]) => s + ((c.notionalUsd / volume) * 100) ** 2, 0) : null;
   const absPnl = coinRows.reduce((s, [, c]) => s + Math.abs(c.realizedPnlUsd), 0);
   const pnlTop = [...coinRows].sort((a, b) => Math.abs(b[1].realizedPnlUsd) - Math.abs(a[1].realizedPnlUsd) || a[0].localeCompare(b[0]))[0];
 
-  // Liquidation events: this account's liquidation fills on one coin less than 10 minutes apart are one event.
-  let liqEvents = 0;
-  const lastLiq = new Map<string, number>();
-  for (const f of liqSelf) {
-    const prev = lastLiq.get(f.coin);
-    if (prev === undefined || f.time - prev > 10 * MIN) liqEvents++;
-    lastLiq.set(f.coin, f.time);
-  }
-
-  // Momentum: did positions open in the direction of the coin's last 24 h move?
-  let aligned = 0;
-  let counted = 0;
-  if (extras.candles) {
-    for (const e of entries) {
-      const cs = extras.candles.get(e.coin);
-      if (!cs || cs.length < 26) continue;
-      let lo = 0;
-      let hi = cs.length - 1;
-      let idx = -1;
-      while (lo <= hi) {
-        const mid = (lo + hi) >> 1;
-        if (cs[mid]!.t + HOUR <= e.time) {
-          idx = mid;
-          lo = mid + 1;
-        } else hi = mid - 1;
-      }
-      if (idx < 24) continue;
-      const ret = (cs[idx]!.c / cs[idx - 24]!.c - 1) * 100;
-      if (!Number.isFinite(ret) || Math.abs(ret) < RULES.momentumFlatPct) continue;
-      counted++;
-      if (Math.sign(ret) === e.side) aligned++;
-    }
-  }
-
-  const topCoins = coinRows
-    .slice(0, 5)
-    .map(([coin, c]) => ({ coin, fills: c.fills, notionalUsd: fixed(c.notionalUsd, 0), sharePct: share(c.notionalUsd, volume), realizedPnlUsd: fixed(c.realizedPnlUsd) }));
-  const busiestHoursUtc = hours
-    .map((count, hour) => ({ hour, fills: count }))
-    .filter((h) => h.fills > 0)
-    .sort((a, b) => b.fills - a.fills || a.hour - b.hour)
-    .slice(0, 3);
-  const times = sorted.map((f) => f.time);
-  const holdUnits = (ms: number | null) =>
-    ms === null ? { minutes: null, hours: null, days: null } : { minutes: fixed(ms / MIN, 1), hours: fixed(ms / HOUR, 2), days: fixed(ms / DAY, 2) };
-  const med = holdUnits(medHold);
+  const mom = momentum(entries, extras.candles);
   const funding = extras.funding ?? null;
 
   const metrics = {
-    window: {
-      requestedFrom: new Date(startTime).toISOString(),
-      to: new Date(endTime).toISOString(),
-      firstFill: times.length ? new Date(times[0]!).toISOString() : null,
-      lastFill: times.length ? new Date(times[times.length - 1]!).toISOString() : null,
-      coveredHours: times.length ? fixed((times[times.length - 1]! - times[0]!) / HOUR, 1) : null,
-      coveredDays: times.length ? fixed((times[times.length - 1]! - times[0]!) / DAY, 1) : null,
-    },
+    window: windowOf(sorted, startTime, endTime),
     trades: {
       fills: n,
-      orders: orders.size,
-      closingFills: closing,
-      closingFillSharePct: share(closing, n),
-      activeDays: daysActive.size,
-      fillsPerActiveDay: fixed(perActiveDay, 1),
-      markets: coins.size,
+      orders: t.orders.size,
+      closingFills: t.closing,
+      closingFillSharePct: share(t.closing, n),
+      activeDays: t.daysActive.size,
+      fillsPerActiveDay: fixed(t.daysActive.size ? n / t.daysActive.size : 0, 1),
+      markets: t.coins.size,
     },
     pnl: {
-      realizedPnlUsd: fixed(realized),
-      feesUsd: fixed(feesUsd),
-      netAfterFeesUsd: fixed(realized - feesUsd),
-      otherFees: [...otherFees.entries()].map(([token, amount]) => ({ token, amount: String(amount) })),
-      winRatePct: closing > 0 ? fixed((wins / closing) * 100, 1) : null,
-      bestFillPnlUsd: fixed(bestFill),
-      worstFillPnlUsd: fixed(worstFill),
-      feesShareOfRealizedPct: realized > 0 ? fixed((feesUsd / realized) * 100, 1) : null,
-      netEdgeBps: volume > 0 ? fixed(((realized - feesUsd) / volume) * 10_000, 2) : null,
-      maxDrawdownUsd: fixed(maxDd),
-      grossProfitFromFillsUsd: fixed(grossWinsFills),
+      realizedPnlUsd: fixed(t.realized),
+      feesUsd: fixed(t.feesUsd),
+      netAfterFeesUsd: fixed(t.realized - t.feesUsd),
+      otherFees: [...t.otherFees.entries()].map(([token, amount]) => ({ token, amount: String(amount) })),
+      winRatePct: t.closing > 0 ? fixed((t.wins / t.closing) * 100, 1) : null,
+      bestFillPnlUsd: fixed(t.bestFill),
+      worstFillPnlUsd: fixed(t.worstFill),
+      feesShareOfRealizedPct: t.realized > 0 ? fixed((t.feesUsd / t.realized) * 100, 1) : null,
+      netEdgeBps: volume > 0 ? fixed(((t.realized - t.feesUsd) / volume) * 10_000, 2) : null,
+      maxDrawdownUsd: fixed(t.maxDrawdown),
+      grossProfitFromFillsUsd: fixed(t.grossWinsFills),
     },
     roundTrips: {
       closed: trips.length,
       stillOpenAtEnd: openAtEnd,
-      wins: winTrips.length,
-      losses: lossTrips.length,
-      winRatePct: trips.length ? fixed((winTrips.length / trips.length) * 100, 1) : null,
-      profitFactor: sumLoss > 0 ? fixed(sumWin / sumLoss, 2) : null,
-      payoffRatio: ratio(avgWin, avgLoss),
-      averageWinUsd: fixed(avgWin),
-      averageLossUsd: avgLoss === null ? null : fixed(-avgLoss),
-      expectancyUsd: trips.length ? fixed(trips.reduce((s, t) => s + t.net, 0) / trips.length) : null,
-      maxConsecutiveLosses: maxStreak,
-      medianEntryNotionalUsd: fixed(median(trips.map((t) => t.entryNotional)), 0),
+      wins: out.winTrips.length,
+      losses: out.lossTrips.length,
+      winRatePct: trips.length ? fixed((out.winTrips.length / trips.length) * 100, 1) : null,
+      profitFactor: out.sumLoss > 0 ? fixed(out.sumWin / out.sumLoss, 2) : null,
+      payoffRatio: ratio(out.avgWin, out.avgLoss),
+      averageWinUsd: fixed(out.avgWin),
+      averageLossUsd: out.avgLoss === null ? null : fixed(-out.avgLoss),
+      expectancyUsd: trips.length ? fixed(trips.reduce((s, tr) => s + tr.net, 0) / trips.length) : null,
+      maxConsecutiveLosses: out.maxStreak,
+      medianEntryNotionalUsd: fixed(median(trips.map((tr) => tr.entryNotional)), 0),
     },
     volume: { totalNotionalUsd: fixed(volume, 0), averageFillNotionalUsd: n ? fixed(volume / n) : null },
     direction: {
-      openedLongNotionalUsd: fixed(openLong, 0),
-      openedShortNotionalUsd: fixed(openShort, 0),
+      openedLongNotionalUsd: fixed(t.openLong, 0),
+      openedShortNotionalUsd: fixed(t.openShort, 0),
       longSharePct: fixed(longPct, 1),
       shortSharePct: longPct === null ? null : fixed(100 - longPct, 1),
       bias,
     },
-    topCoins,
+    topCoins: coinRows
+      .slice(0, 5)
+      .map(([coin, c]) => ({ coin, fills: c.fills, notionalUsd: fixed(c.notionalUsd, 0), sharePct: share(c.notionalUsd, volume), realizedPnlUsd: fixed(c.realizedPnlUsd) })),
     concentration: {
       topCoin: coinRows[0]?.[0] ?? null,
       topCoinVolumeSharePct: coinRows[0] ? share(coinRows[0][1].notionalUsd, volume) : null,
@@ -589,63 +690,54 @@ export function profile(fills: FillRaw[], startTime: number, endTime: number, ex
       topPnlCoin: pnlTop && absPnl > 0 ? pnlTop[0] : null,
       topPnlCoinSharePct: pnlTop && absPnl > 0 ? share(Math.abs(pnlTop[1].realizedPnlUsd), absPnl) : null,
     },
-    busiestHoursUtc,
+    busiestHoursUtc: t.hours
+      .map((count, hour) => ({ hour, fills: count }))
+      .filter((h) => h.fills > 0)
+      .sort((a, b) => b.fills - a.fills || a.hour - b.hour)
+      .slice(0, 3),
     holding: {
       roundTrips: trips.length,
       medianHoldMinutes: med.minutes,
       medianHoldHours: med.hours,
       medianHoldDays: med.days,
-      band: band?.id ?? null,
-      bandLowerMinutes: band ? fixed(band.lo / MIN, 0) : null,
-      bandUpperMinutes: band && Number.isFinite(band.hi) ? fixed(band.hi / MIN, 0) : null,
-      shareInBandPct: band ? share(inBand, trips.length) : null,
-      medianWinnerHoldHours: holdUnits(medWinHold).hours,
-      medianLoserHoldHours: holdUnits(medLossHold).hours,
-      loserToWinnerHoldRatio: ratio(medLossHold, medWinHold),
+      band: out.band?.id ?? null,
+      bandLowerMinutes: out.band ? fixed(out.band.lo / MIN, 0) : null,
+      bandUpperMinutes: out.band && Number.isFinite(out.band.hi) ? fixed(out.band.hi / MIN, 0) : null,
+      shareInBandPct: out.band ? share(out.inBand, trips.length) : null,
+      medianWinnerHoldHours: holdUnits(out.medWinHold).hours,
+      medianLoserHoldHours: holdUnits(out.medLossHold).hours,
+      loserToWinnerHoldRatio: ratio(out.medLossHold, out.medWinHold),
     },
     execution: {
-      makerVolumeSharePct: share(makerVolume, volume),
-      makerFillSharePct: share(makerFills, n),
-      twoSidedMakerHoursPct: share(twoSided, makerBucketCount),
-      twapFillSharePct: share(twapFills, n),
+      makerVolumeSharePct: share(t.makerVolume, volume),
+      makerFillSharePct: share(t.makerFills, n),
+      twoSidedMakerHoursPct: share(twoSided, t.makerBuckets.size),
+      twapFillSharePct: share(t.twapFills, n),
       clientIdOrderSharePct: share(orderList.filter((o) => o.cloid).length, orderList.length),
-      repeatedSizeOrderSharePct: share(repeatHits, repeatBase),
+      repeatedSizeOrderSharePct: share(repeats.hits, repeats.base),
     },
-    timing: {
-      activeUtcHours: orderHours.filter((h) => h > 0).length,
-      hourEntropy: fixed(entropyNorm, 2),
-      medianSleepGapHours: sleepGap === null ? null : fixed(sleepGap / HOUR, 1),
-      orderGapCv: fixed(gapCv, 2),
-    },
+    timing: orderTiming(orderList, startTime, endTime),
     averagingDown: {
       tripsWithUnderwaterAdds: underwaterTrips.length,
       sharePct: share(underwaterTrips.length, trips.length),
       medianLargestAddToFirstEntry: fixed(median(addRatios), 2),
       adverseMovePct: RULES.adverseAddPct,
     },
-    afterOutcome: {
-      nextAfterLoss: afterLoss.length,
-      nextAfterWin: afterWin.length,
-      medianEntryAfterLossUsd: fixed(sizeAfterLoss, 0),
-      medianEntryAfterWinUsd: fixed(sizeAfterWin, 0),
-      sizeAfterLossVsWin: ratio(sizeAfterLoss, sizeAfterWin),
-      medianMinutesToNextAfterLoss: gapAfterLoss === null ? null : fixed(gapAfterLoss / MIN, 1),
-      medianMinutesToNextAfterWin: gapAfterWin === null ? null : fixed(gapAfterWin / MIN, 1),
-    },
+    afterOutcome: afterOutcome(trips),
     leverage: {
-      peakGrossLeverage: levs.length ? fixed(Math.max(...levs), 2) : null,
-      medianGrossLeverage: fixed(median(levs), 2),
+      peakGrossLeverage: t.leverages.length ? fixed(Math.max(...t.leverages), 2) : null,
+      medianGrossLeverage: fixed(median(t.leverages), 2),
     },
     liquidations: {
-      events: liqEvents,
-      fills: liqSelf.length,
-      realizedPnlUsd: fixed(liqSelf.reduce((s, f) => s + (num(f.closedPnl) ?? 0), 0)),
-      counterpartyFills: liqCounterparty,
+      events: liquidationEvents(t.liqSelf),
+      fills: t.liqSelf.length,
+      realizedPnlUsd: fixed(t.liqSelf.reduce((s, f) => s + (num(f.closedPnl) ?? 0), 0)),
+      counterpartyFills: t.liqCounterparty,
     },
     funding: funding ? { netUsd: fixed(funding.netUsd), payments: funding.payments, complete: !funding.capped } : null,
     momentum: {
-      entriesChecked: counted,
-      withTrendPct: share(aligned, counted),
+      entriesChecked: mom.counted,
+      withTrendPct: share(mom.aligned, mom.counted),
       lookbackHours: 24,
     },
   };

@@ -3,6 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "description": "Pay-per-call in HYPE over x402: native HYPE on Elysium and HyperEVM, and HYPE spot sends on HyperCore.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KolyAgent/koly-agent.git",
+    "directory": "packages/pay"
+  },
+  "bugs": {
+    "url": "https://github.com/KolyAgent/koly-agent/issues"
+  },
+  "homepage": "https://kolyagent.com",
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -10,6 +20,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-exclude=test/** --test-coverage-lines=85 --test-coverage-branches=60 --test-coverage-functions=80 test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
     "e2e:fork": "node e2e/fork.ts",
     "e2e:hypercore": "node e2e/hypercore-testnet.ts"
@@ -20,5 +31,8 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }

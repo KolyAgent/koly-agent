@@ -1,12 +1,13 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { createWalletClient, fallback, http, type Address, type Hex } from "viem";
+import { createWalletClient, encodeFunctionData, fallback, http, parseAbi, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { formatDecimal, spotSendTypedData, type EvmRailSpec, type HyperCoreRailSpec, type RailId } from "@kolyagent/pay";
+import { formatDecimal, spotSendTypedData, type EvmRailSpec, type HyperCoreRailSpec, type RailId, type TokenRailSpec } from "@kolyagent/pay";
 import type { HyperCoreApi } from "@kolyagent/pay/server";
 
 // When a skill fails after its payment settled, the same amount goes back to the payer on the same rail. Each
-// payment is refunded at most once; a refund that cannot be sent right now is queued for the operator.
+// payment is refunded at most once; a refund that cannot be sent right now is queued for the operator. A $KOLY
+// payment is refunded in $KOLY.
 
 export interface RefundRequest {
   rail: RailId;
@@ -29,6 +30,8 @@ export interface RefundResult {
 export interface RefundSenders {
   evm?(rail: "elysium" | "hyperevm", to: Address, value: bigint): Promise<Hex>;
   core?(to: Address, amount: bigint): Promise<string>;
+  /** $KOLY: transfer(to, amount) on the token, from payTo. */
+  token?(to: Address, amount: bigint): Promise<Hex>;
 }
 
 export interface RefundLine extends RefundRequest {
@@ -94,6 +97,9 @@ export class Refunder {
         if (r.rail === "hypercore") {
           if (!this.senders.core) throw new Error("no HyperCore refund signer configured");
           tx = await this.senders.core(r.payer, amount);
+        } else if (r.rail === "koly") {
+          if (!this.senders.token) throw new Error("no token refund signer configured");
+          tx = await this.senders.token(r.payer, amount);
         } else {
           if (!this.senders.evm) throw new Error("no EVM refund signer configured");
           tx = await this.senders.evm(r.rail, r.payer, amount);
@@ -110,11 +116,14 @@ export class Refunder {
   }
 }
 
-/** Real senders: HYPE transfers signed with the payTo key. */
+const TRANSFER = parseAbi(["function transfer(address to, uint256 amount) returns (bool)"]);
+
+/** Real senders: HYPE (or $KOLY) transfers signed with the payTo key. */
 export function liveRefundSenders(opts: {
   key: Hex;
   evm: Partial<Record<"elysium" | "hyperevm", { spec: EvmRailSpec; rpc?: string[] }>>;
   core?: { spec: HyperCoreRailSpec; api: HyperCoreApi };
+  token?: { spec: TokenRailSpec; rpc?: string[] };
 }): RefundSenders {
   const account = privateKeyToAccount(opts.key);
   const senders: RefundSenders = {};
@@ -125,6 +134,13 @@ export function liveRefundSenders(opts: {
     const wallet = createWalletClient({ account, chain: cfg.spec.chain, transport: fallback(urls.map((u) => http(u, { timeout: 15_000 }))) });
     return wallet.sendTransaction({ to, value, chain: cfg.spec.chain });
   };
+  if (opts.token) {
+    const { spec, rpc } = opts.token;
+    senders.token = async (to, amount) => {
+      const wallet = createWalletClient({ account, chain: spec.chain, transport: fallback((rpc ?? spec.chain.rpcUrls.default.http).map((u) => http(u, { timeout: 15_000 }))) });
+      return wallet.sendTransaction({ to: spec.token, data: encodeFunctionData({ abi: TRANSFER, functionName: "transfer", args: [to, amount] }), chain: spec.chain });
+    };
+  }
   if (opts.core) {
     const { spec, api } = opts.core;
     senders.core = async (to, amount) => {

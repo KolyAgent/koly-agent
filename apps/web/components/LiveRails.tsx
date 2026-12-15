@@ -7,7 +7,7 @@ import { useLiveCatalog } from "./useCatalog.ts";
 // The payment rails as the running server offers them (KOLY_RAILS). The root layout passes them in with the page; only
 // when the server could not read its own configuration are they fetched in the browser, showing every rail until then.
 
-type RailId = "elysium" | "hyperevm" | "hypercore";
+type RailId = "elysium" | "hyperevm" | "hypercore" | "koly";
 
 const ALL: { id: RailId; name: string; network: string; handover: string; gas: string }[] = [
   {
@@ -31,18 +31,26 @@ const ALL: { id: RailId; name: string; network: string; handover: string; gas: s
     handover: "A signed spotSend of the quoted HYPE from your spot balance. Koly submits it to Hyperliquid.",
     gas: "None",
   },
+  {
+    id: "koly",
+    name: "$KOLY on Elysium",
+    network: "eip155:99901",
+    handover: "A signed transfer(payTo, amount) on the $KOLY contract, or the hash of one you sent with the quote id after its arguments.",
+    gas: "HYPE",
+  },
 ];
 
+/** Every rail the server takes. $KOLY is listed only when the server offers it (a token is set). */
 function useRails() {
   const live = useLiveCatalog();
-  if (live.state !== "ready" || live.data.rails.length === 0) return ALL;
+  if (live.state !== "ready" || live.data.rails.length === 0) return ALL.filter((r) => r.id !== "koly");
   const on = new Set(live.data.rails.map((r) => r.id));
   return ALL.filter((r) => on.has(r.id));
 }
 
-/** "Elysium, HyperEVM or HyperCore", from the rails the server takes. */
+/** "Elysium, HyperEVM or HyperCore", from the HYPE rails the server takes. */
 export function RailNames({ bold = false }: { bold?: boolean }) {
-  const rails = useRails();
+  const rails = useRails().filter((r) => r.id !== "koly");
   return (
     <>
       {rails.map((r, i) => (

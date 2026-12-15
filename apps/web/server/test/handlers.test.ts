@@ -7,6 +7,7 @@ import { SkillError, type AgentDef, type Chains, type Net, type SkillDef } from 
 import { buyer, fakeChain, fakeCore, fakeCoreApi, fakeEvmClient, seller, QUOTE_KEY } from "../../../../packages/pay/test/helpers.ts";
 import { loadConfig } from "../config.ts";
 import { handleCatalog, handleSkill, handleStatus, handleTry, type App } from "../handlers.ts";
+import { GovernanceStore } from "../governance.ts";
 import { clientIp, FailureLimiter, ResultCache, TrialLimiter } from "../limits.ts";
 import { Refunder } from "../refunds.ts";
 
@@ -35,7 +36,7 @@ function setup(opts: { payTo?: boolean; hops?: number } = {}) {
   const refunds: { to: string; value: bigint }[] = [];
   const refunder = new Refunder({ evm: async (_r, to, value) => { refunds.push({ to, value }); return "0xrefund"; } }, null);
   const chains = { evm: () => ({ getBlockNumber: async () => 1n }), hlInfo: async () => ({}), explorerAddress: () => "", explorerTx: () => "" } as unknown as Chains;
-  const app: App = { config, agents: AGENTS, facilitator, priceFeed, deps: { net: {} as Net, chains, keys: { xaiApiKey: "test-key" } }, refunder, trial: new TrialLimiter(config.trialPerDay), results: new ResultCache(), inFlight: new Map(), payments, ownerGuard: new FailureLimiter() };
+  const app: App = { config, agents: AGENTS, facilitator, priceFeed, deps: { net: {} as Net, chains, keys: { xaiApiKey: "test-key" } }, refunder, trial: new TrialLimiter(config.trialPerDay), results: new ResultCache(), inFlight: new Map(), payments, ownerGuard: new FailureLimiter(), token: null, governance: new GovernanceStore(null) };
   return { app, ely, refunds };
 }
 

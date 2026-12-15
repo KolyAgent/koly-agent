@@ -4583,3 +4583,188 @@ main:has(> .closing:last-child) + .colophon {
     gap: 0.8rem;
   }
 }
+
+/* $KOLY: the contract line, the tier check and holder votes. */
+.koly-contract {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1.1rem;
+  margin-top: 1.6rem;
+  padding: 0.9rem 1.1rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-m);
+  background: var(--paper-deep);
+  font-size: var(--step-0);
+}
+
+.koly-contract__label {
+  color: var(--ink-faint);
+}
+
+.koly-contract__address {
+  font-family: var(--mono);
+  color: var(--ice);
+  overflow-wrap: anywhere;
+}
+
+.koly-price {
+  margin-top: 0.8rem;
+  color: var(--ink-soft);
+}
+
+.koly-price .num {
+  font-size: var(--step-2);
+  color: var(--ice);
+  margin-right: 0.35rem;
+}
+
+.koly-check {
+  margin-top: 1.6rem;
+  max-width: 44rem;
+}
+
+.koly-check__form label {
+  display: block;
+  margin-bottom: 0.4rem;
+  color: var(--ink-soft);
+}
+
+.koly-check__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.9rem;
+}
+
+.koly-check__row .ask__input {
+  flex: 1 1 22rem;
+  font-family: var(--mono);
+}
+
+.koly-wallet code {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.koly-tally {
+  max-width: 28rem;
+  margin-block: 1.2rem;
+}
+
+.koly-votes {
+  display: grid;
+  gap: 1.4rem;
+}
+
+.koly-vote {
+  padding: 1.4rem 1.5rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-l);
+  background: var(--paper-deep);
+}
+
+.koly-vote__head h3 {
+  font-size: var(--step-2);
+}
+
+.koly-vote__head p {
+  margin-top: 0.2rem;
+}
+
+.koly-vote > p {
+  margin-top: 0.8rem;
+  color: var(--ink-soft);
+}
+
+.koly-vote__options {
+  display: grid;
+  gap: 0.6rem;
+  margin: 1.1rem 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.koly-vote__option {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 0.4rem 0.8rem;
+  padding: 0.7rem 0.9rem 0.95rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-m);
+  overflow: hidden;
+}
+
+.koly-vote__option:has(input) {
+  cursor: pointer;
+}
+
+.koly-vote__option[data-picked="true"] {
+  border-color: var(--cyan);
+}
+
+.koly-vote__option:has(input:focus-visible) {
+  outline: 2px solid var(--sky);
+  outline-offset: 2px;
+}
+
+.koly-vote__option input {
+  accent-color: var(--cyan);
+}
+
+.koly-vote__option:not(:has(input)) .koly-vote__label {
+  grid-column: 1 / 3;
+}
+
+.koly-vote__count {
+  color: var(--ink-faint);
+  font-size: var(--step--1);
+  white-space: nowrap;
+}
+
+.koly-vote__bar {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-end: 0;
+  block-size: 3px;
+  background: var(--cyan);
+  transition: inline-size 400ms var(--ease);
+}
+
+.koly-vote__act {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  margin-top: 1.1rem;
+}
+
+.koly-vote__ok {
+  color: var(--verdigris);
+}
+
+.koly-vote__err {
+  color: var(--rust);
+}
+
+@media (max-width: 560px) {
+  .koly-vote__option {
+    grid-template-columns: auto 1fr;
+  }
+
+  .koly-vote__count {
+    grid-column: 2;
+  }
+
+  .koly-vote__option:not(:has(input)) .koly-vote__count {
+    grid-column: 1 / 3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .koly-vote__bar {
+    transition: none;
+  }
+}

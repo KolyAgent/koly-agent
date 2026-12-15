@@ -22,4 +22,4 @@ export {
 } from "./client.ts";
 export { memoryLedger, type SpendLedger, type SpendRecord } from "./ledger.ts";
 export { fileSpendLedger } from "./ledger-file.ts";
-export type { RailId } from "@kolyagent/pay";
+export type { HypeRailId as RailId } from "@kolyagent/pay";

@@ -28,11 +28,23 @@ export function formatDecimal(value: bigint, decimals: number): string {
   return frac ? `${whole}.${frac}` : whole.toString();
 }
 
-/** HYPE base units for a dollar price, rounded up so the seller never receives less than the price. */
+/**
+ * Base units of an asset (HYPE or a token) for a dollar price, given the asset's dollar rate. Rounded up so the
+ * seller never receives less than the price.
+ */
 export function usdToBaseUnits(priceUsd: string, hypeUsd: string, decimals: number): bigint {
   const price = parseDecimal(priceUsd, 18);
   const hype = parseDecimalLenient(hypeUsd, 18);
-  if (hype <= 0n) throw new Error("HYPE price must be positive");
+  if (hype <= 0n) throw new Error("the asset price must be positive");
   const scaled = price * 10n ** BigInt(decimals);
   return (scaled + hype - 1n) / hype;
+}
+
+/** Highest holder discount a quote may carry: 90%. */
+export const MAX_DISCOUNT_BPS = 9000;
+
+/** The dollar price after a discount in basis points, rounded down to 18 decimals. */
+export function discountedUsd(priceUsd: string, discountBps: number): string {
+  if (!discountBps) return priceUsd;
+  return formatDecimal((parseDecimal(priceUsd, 18) * BigInt(10_000 - discountBps)) / 10_000n, 18);
 }

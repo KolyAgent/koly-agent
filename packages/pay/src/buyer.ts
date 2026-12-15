@@ -1,4 +1,4 @@
-import type { LocalAccount, PublicClient } from "viem";
+import { encodeFunctionData, getAddress, parseAbi, type LocalAccount, type PublicClient } from "viem";
 import { formatDecimal } from "./amounts.ts";
 import { spotSendTypedData } from "./hypercore.ts";
 import { MAX_PAYMENT_GAS } from "./evm.ts";
@@ -15,7 +15,18 @@ const RAIL_OF: Record<string, RailId> = {
 };
 
 export function railOf(req: PaymentRequirements): RailId | null {
+  if (req.extra?.assetTransferMethod === "erc20-tx") return "koly";
   return RAIL_OF[req.network] ?? null;
+}
+
+const TRANSFER_ABI = parseAbi(["function transfer(address to, uint256 amount) returns (bool)"]);
+
+/** The transaction that pays `req` on an EVM rail: a plain HYPE transfer, or transfer(payTo, amount) on the token. */
+export function paymentCall(req: PaymentRequirements): { to: `0x${string}`; value: bigint; data: Hex } {
+  const method = req.extra.assetTransferMethod;
+  if (method === "native-tx") return { to: getAddress(req.payTo), value: BigInt(req.amount), data: "0x" };
+  if (method === "erc20-tx") return { to: getAddress(req.asset), value: 0n, data: encodeFunctionData({ abi: TRANSFER_ABI, functionName: "transfer", args: [getAddress(req.payTo), BigInt(req.amount)] }) };
+  throw new Error(`Requirement on ${req.network} is not paid with an EVM transaction`);
 }
 
 /** The first requirement on a preferred rail, in the order given. */
@@ -30,26 +41,29 @@ export function pickRequirement(required: PaymentRequired, prefer: RailId[]): Pa
 export type PayerClient = Pick<PublicClient, "getTransactionCount" | "estimateFeesPerGas" | "estimateGas" | "getChainId">;
 
 /**
- * Signs (but does not broadcast) a HYPE transfer that pays `req`. The seller's facilitator broadcasts it after
- * checking it. Needs an account that can sign raw transactions: a local key, not a browser wallet.
+ * Signs (but does not broadcast) the transfer that pays `req`: HYPE, or the token on the "erc20-tx" rail. The
+ * seller's facilitator broadcasts it after checking it. Needs an account that can sign raw transactions: a local
+ * key, not a browser wallet.
  */
 export async function signNativeTxPayment(req: PaymentRequirements, account: Pick<LocalAccount, "address" | "signTransaction">, client: PayerClient): Promise<PaymentPayload> {
-  if (req.extra.assetTransferMethod !== "native-tx") throw new Error(`Requirement on ${req.network} is not a native HYPE transfer`);
+  const { to, value, data } = paymentCall(req);
   const chainId = Number(req.network.split(":")[1]);
   const actual = await client.getChainId();
   if (actual !== chainId) throw new Error(`RPC is on chain ${actual}, the requirement is for ${chainId}`);
-  const value = BigInt(req.amount);
+  // A token transfer costs more than a plain one; without an estimate, assume a typical ERC-20 transfer.
+  const fallbackGas = data === "0x" ? 21_000n : 65_000n;
   const [nonce, fees, estimated] = await Promise.all([
     client.getTransactionCount({ address: account.address, blockTag: "pending" }),
     client.estimateFeesPerGas(),
-    client.estimateGas({ account: account.address, to: req.payTo, value }).catch(() => 21_000n),
+    client.estimateGas({ account: account.address, to, value, data }).catch(() => fallbackGas),
   ]);
   const gas = estimated > MAX_PAYMENT_GAS ? MAX_PAYMENT_GAS : estimated < 21_000n ? 21_000n : estimated;
   const transaction = await account.signTransaction({
     type: "eip1559",
     chainId,
-    to: req.payTo,
+    to,
     value,
+    ...(data === "0x" ? {} : { data }),
     nonce,
     gas,
     // Twice the suggested cap leaves room for the base fee to rise before the seller broadcasts.
@@ -91,12 +105,14 @@ export async function signSpotSendPayment(req: PaymentRequirements, signer: Type
 export type SendTransaction = (tx: { to: `0x${string}`; value: bigint; data: Hex; chainId: number }) => Promise<Hex>;
 
 /**
- * Pays `req` from a wallet that can only send: broadcasts the HYPE transfer with the quote id as calldata and
- * returns the hash proof to put in the payment header. The recipient must accept calldata (an ordinary address does).
+ * Pays `req` from a wallet that can only send: broadcasts the transfer with the quote id appended to its calldata
+ * and returns the hash proof to put in the payment header. For HYPE the calldata is the quote id alone (the recipient
+ * must accept calldata, as an ordinary address does); for a token it follows transfer(payTo, amount).
  */
 export async function sendNativeTxPayment(req: PaymentRequirements, send: SendTransaction): Promise<PaymentPayload> {
-  if (req.extra.assetTransferMethod !== "native-tx") throw new Error(`Requirement on ${req.network} is not a native HYPE transfer`);
+  const { to, value, data } = paymentCall(req);
   const chainId = Number(req.network.split(":")[1]);
-  const transactionHash = await send({ to: req.payTo, value: BigInt(req.amount), data: req.extra.quote.id, chainId });
+  const withQuote = `${data}${req.extra.quote.id.toLowerCase().replace(/^0x/, "")}` as Hex;
+  const transactionHash = await send({ to, value, data: withQuote, chainId });
   return { x402Version: X402_VERSION, accepted: req, payload: { transactionHash } };
 }

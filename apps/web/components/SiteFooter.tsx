@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { BRAND } from "../lib/brand.ts";
+import { tokenLive } from "../lib/token.ts";
 import { Coin } from "./Coin.tsx";
 import { RailNames } from "./LiveRails.tsx";
 
@@ -29,6 +30,11 @@ export function SiteFooter() {
             <li>
               <Link href="/pricing">Pricing</Link>
             </li>
+            {tokenLive() ? (
+              <li>
+                <Link href="/token">$KOLY</Link>
+              </li>
+            ) : null}
             <li>
               <Link href="/docs">HTTP API</Link>
             </li>

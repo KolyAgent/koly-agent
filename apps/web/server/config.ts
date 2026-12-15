@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import type { RailId } from "@kolyagent/pay";
+import type { HypeRailId } from "@kolyagent/pay";
 import { trimTrailingSlashes } from "../lib/format.ts";
+import { BUYBACK, KOLY_TOKEN } from "../lib/token.ts";
 
 // Everything the server reads from its environment, checked once at start. Secrets stay in this object and are
 // never logged or sent to the browser.
@@ -16,7 +17,12 @@ export interface ServerConfig {
   refundKey: Hex | null;
   quoteKey: string;
   quoteKeyIsEphemeral: boolean;
-  rails: RailId[];
+  /** HYPE rails (KOLY_RAILS). The $KOLY rail is added on its own whenever a token is set. */
+  rails: HypeRailId[];
+  /** The $KOLY contract: KOLY_TOKEN, else lib/token.ts. Null switches every token feature off. */
+  token: Address | null;
+  /** Wallet whose incoming $KOLY is the buyback ledger: KOLY_BUYBACK_WALLET, else lib/token.ts. */
+  buybackWallet: Address | null;
   dataDir: string;
   keys: Record<string, string | undefined>;
   elysiumRpc?: string[];
@@ -80,8 +86,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const ownerToken = env.KOLY_OWNER_TOKEN?.trim() || null;
   if (ownerToken && ownerToken.length < 32) throw new ConfigError("KOLY_OWNER_TOKEN must be at least 32 characters");
 
-  const rails = (list(env.KOLY_RAILS) ?? ["elysium", "hyperevm", "hypercore"]) as RailId[];
+  const rails = (list(env.KOLY_RAILS) ?? ["elysium", "hyperevm", "hypercore"]) as HypeRailId[];
   for (const r of rails) if (!["elysium", "hyperevm", "hypercore"].includes(r)) throw new ConfigError(`KOLY_RAILS: unknown rail ${r}`);
+
+  const address = (name: string, v: string | undefined | null): Address | null => {
+    if (!v) return null;
+    if (!isAddress(v, { strict: false })) throw new ConfigError(`${name} is not an address`);
+    return getAddress(v);
+  };
+  const token = address("KOLY_TOKEN", env.KOLY_TOKEN || KOLY_TOKEN.address);
+  const buybackWallet = address("KOLY_BUYBACK_WALLET", env.KOLY_BUYBACK_WALLET || BUYBACK.wallet);
 
   return {
     network,
@@ -91,6 +105,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     quoteKey,
     quoteKeyIsEphemeral,
     rails,
+    token,
+    buybackWallet,
     dataDir: env.KOLY_DATA_DIR ?? "./data",
     keys: { xaiApiKey: env.XAI_API_KEY || undefined },
     elysiumRpc: list(env.KOLY_RPC_ELYSIUM),

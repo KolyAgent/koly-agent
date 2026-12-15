@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { explorerTxUrl, formatDecimal, MAINNET_RAILS, parseDecimalLenient, TESTNET_RAILS, type RailId, type RailSpec } from "@kolyagent/pay";
+import { explorerTxUrl, formatDecimal, MAINNET_RAILS, NATIVE_ASSET, parseDecimalLenient, TESTNET_RAILS, type HypeRailId, type RailId, type RailSpec } from "@kolyagent/pay";
 import type { PaymentRecord } from "@kolyagent/pay/server";
 import type { App } from "./handlers.ts";
 import { clientIp } from "./limits.ts";
@@ -10,7 +10,7 @@ import type { RefundLine } from "./refunds.ts";
 // keeps (payments.jsonl, refunds.jsonl, in-memory free-run counts) and never returns a key.
 
 const HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex, nofollow" };
-const RAILS: RailId[] = ["elysium", "hyperevm", "hypercore"];
+const RAILS: HypeRailId[] = ["elysium", "hyperevm", "hypercore"];
 const DAY_MS = 86_400_000;
 const DAYS = 30;
 const RECENT = 50;
@@ -54,8 +54,8 @@ export async function handleOwnerSummary(app: App, req: Request): Promise<Respon
     return answer(401, errorBody("unauthorized", "Send the owner token as Authorization: Bearer <token>."), { "www-authenticate": 'Bearer realm="koly-owner"' });
   }
 
-  const hypeUsd = await app.priceFeed.hypeUsd().catch(() => null);
-  return answer(200, ownerSummary(app, hypeUsd, Date.now()));
+  const [hypeUsd, tokenUsd] = await Promise.all([app.priceFeed.hypeUsd().catch(() => null), app.token?.priceUsd().catch(() => null) ?? Promise.resolve(null)]);
+  return answer(200, ownerSummary(app, hypeUsd, Date.now(), tokenUsd));
 }
 
 /* ---------- aggregation ---------- */
@@ -65,8 +65,14 @@ interface RailRef {
   spec: RailSpec;
 }
 
-/** Only rails of the network this server runs on: testnet HYPE in an old record never counts as takings. */
-export function railOf(app: App, network: string): RailRef | null {
+/**
+ * Only rails of the network this server runs on: testnet HYPE in an old record never counts as takings. A $KOLY
+ * payment (its asset is the token) is the "koly" rail, never HYPE, although both are on Elysium.
+ */
+export function railOf(app: App, network: string, asset?: string): RailRef | null {
+  const a = asset?.toLowerCase();
+  if (a && app.token && a === app.token.spec.token.toLowerCase()) return network === app.token.spec.network ? { id: "koly", spec: app.token.spec } : null;
+  if (a && a !== NATIVE_ASSET && !a.startsWith("hype:")) return null;
   const set = app.config.network === "mainnet" ? MAINNET_RAILS : TESTNET_RAILS;
   for (const id of RAILS) if (set[id].network === network) return { id, spec: set[id] };
   return null;
@@ -105,7 +111,7 @@ export function skillOf(resource: string | undefined): string {
 
 function addressUrl(spec: RailSpec, address: string | undefined): string | null {
   if (!address || !/^0x[0-9a-fA-F]{40}$/.test(address)) return null;
-  if (spec.method === "native-tx") return spec.chain.blockExplorers ? `${spec.chain.blockExplorers.default.url}/address/${address}` : null;
+  if (spec.method !== "hypercore-spot-send") return spec.chain.blockExplorers ? `${spec.chain.blockExplorers.default.url}/address/${address}` : null;
   return `${spec.hyperliquidChain === "Mainnet" ? "https://app.hyperliquid.xyz" : "https://app.hyperliquid-testnet.xyz"}/explorer/address/${address}`;
 }
 
@@ -124,7 +130,7 @@ interface Sum {
 
 const sum = (): Sum => ({ count: 0, wei: 0n });
 
-export function ownerSummary(app: App, hypeUsd: string | null, now: number) {
+export function ownerSummary(app: App, hypeUsd: string | null, now: number, tokenUsd: string | null = null) {
   const records = app.payments?.list() ?? [];
   const specs = app.config.network === "mainnet" ? MAINNET_RAILS : TESTNET_RAILS;
 
@@ -138,12 +144,19 @@ export function ownerSummary(app: App, hypeUsd: string | null, now: number) {
   const weekStart = utcDay(now - 6 * DAY_MS);
   const week = sum();
   const todaySum = sum();
+  const tokenTakings = { count: 0, units: 0n };
 
   for (const r of records) {
     statuses[r.status] = (statuses[r.status] ?? 0) + 1;
     if (r.status !== "settled") continue;
-    const rail = railOf(app, r.network);
+    const rail = railOf(app, r.network, r.asset);
     const units = baseUnits(r.amount);
+    if (rail?.id === "koly") {
+      // $KOLY takings are counted on their own, never added to HYPE.
+      tokenTakings.count++;
+      tokenTakings.units += units;
+      continue;
+    }
     const wei = rail ? toWei(units, rail.spec.decimals) : 0n;
     all.count++;
     all.wei += wei;
@@ -185,9 +198,9 @@ export function ownerSummary(app: App, hypeUsd: string | null, now: number) {
 
   const refundLines = app.refunder.all();
   const refundAmount = (l: RefundLine) => {
-    const rail = railOf(app, l.network);
+    const rail = l.rail === "koly" ? (app.token ? { id: "koly" as const, spec: app.token.spec as RailSpec } : null) : railOf(app, l.network);
     const units = baseUnits(l.amount);
-    return { rail, units, wei: rail ? toWei(units, rail.spec.decimals) : 0n };
+    return { rail, units, wei: rail && rail.id !== "koly" ? toWei(units, rail.spec.decimals) : 0n };
   };
   const queued = refundLines.filter((l) => l.status === "queued").sort((a, b) => a.at - b.at);
   const queuedSum = sum();
@@ -213,6 +226,16 @@ export function ownerSummary(app: App, hypeUsd: string | null, now: number) {
       all: figure(all),
       today: figure(todaySum),
       last7Days: figure(week),
+      /** Calls paid in $KOLY, counted apart from HYPE. Null while no token is set. */
+      token: app.token
+        ? {
+            symbol: app.token.spec.symbol,
+            settled: tokenTakings.count,
+            baseUnits: tokenTakings.units.toString(),
+            amount: formatDecimal(tokenTakings.units, app.token.spec.decimals),
+            usdEstimate: tokenUsd ? tokenUsdEstimate(tokenTakings.units, app.token.spec.decimals, tokenUsd) : null,
+          }
+        : null,
     },
     statuses,
     skills: [...skills.entries()]
@@ -231,16 +254,19 @@ export function ownerSummary(app: App, hypeUsd: string | null, now: number) {
       .slice(-RECENT)
       .reverse()
       .map((r) => {
-        const rail = railOf(app, r.network);
+        const rail = railOf(app, r.network, r.asset);
         const units = baseUnits(r.amount);
+        const isToken = rail?.id === "koly";
         return {
           at: new Date(r.at).toISOString(),
           rail: rail?.id ?? null,
+          unit: isToken ? (rail.spec as { symbol: string }).symbol : "HYPE",
           network: r.network,
           skill: skillOf(r.resource),
           payer: r.payer ?? null,
           payerUrl: rail ? addressUrl(rail.spec, r.payer) : null,
-          hype: rail ? formatDecimal(units, rail.spec.decimals) : null,
+          hype: rail && !isToken ? formatDecimal(units, rail.spec.decimals) : null,
+          amount: rail ? formatDecimal(units, rail.spec.decimals) : null,
           baseUnits: units.toString(),
           status: r.status,
           transaction: r.transaction || null,
@@ -257,7 +283,9 @@ export function ownerSummary(app: App, hypeUsd: string | null, now: number) {
           network: l.network,
           payer: l.payer,
           payerUrl: rail ? addressUrl(rail.spec, l.payer) : null,
-          hype: rail ? formatDecimal(units, rail.spec.decimals) : null,
+          hype: rail && rail.id !== "koly" ? formatDecimal(units, rail.spec.decimals) : null,
+          amount: rail ? formatDecimal(units, rail.spec.decimals) : null,
+          unit: rail?.id === "koly" ? (rail.spec as { symbol: string }).symbol : "HYPE",
           baseUnits: units.toString(),
           decimals: rail?.spec.decimals ?? null,
           paymentTx: l.paymentTx || null,
@@ -273,6 +301,16 @@ export function ownerSummary(app: App, hypeUsd: string | null, now: number) {
     },
     freeRuns: { perDay: app.config.trialPerDay, ...app.trial.today() },
   };
+}
+
+/** Dollars for token base units at a token price, rounded to 4 decimals. */
+function tokenUsdEstimate(units: bigint, decimals: number, priceUsd: string): string | null {
+  try {
+    const scaled = (units * parseDecimalLenient(priceUsd, WEI)) / 10n ** BigInt(decimals);
+    return formatDecimal((scaled + 5n * 10n ** 13n) / 10n ** 14n, 4);
+  } catch {
+    return null;
+  }
 }
 
 export type OwnerSummary = ReturnType<typeof ownerSummary>;

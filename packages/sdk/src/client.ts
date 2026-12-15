@@ -4,9 +4,11 @@ import {
   HEADER_PAYMENT_RESPONSE,
   HEADER_PAYMENT_SIGNATURE,
   MAINNET_RAILS,
+  MAX_DISCOUNT_BPS,
   NATIVE_ASSET,
   TESTNET_RAILS,
   decodeHeader,
+  discountedUsd,
   encodeHeader,
   explorerTxUrl,
   formatDecimal,
@@ -21,12 +23,18 @@ import {
   type PaymentPayload,
   type PaymentRequired,
   type PaymentRequirements,
-  type RailId,
+  type HypeRailId,
   type RailSpec,
   type SettleResult,
 } from "@kolyagent/pay";
 import { hyperliquidPriceFeed, type PriceFeed } from "@kolyagent/pay";
 import { memoryLedger, type SpendLedger, type SpendRecord } from "./ledger.ts";
+
+/** The rails this client pays on. Koly also takes $KOLY, which this client does not pay in. */
+type RailId = HypeRailId;
+
+/** Header naming the wallet that will pay, so a $KOLY holder is quoted their discount. */
+const HEADER_PAYER = "KOLY-PAYER";
 
 /** The string without trailing slashes. A loop rather than /\/+$/, which backtracks on long runs of slashes. */
 function trimTrailingSlashes(s: string): string {
@@ -220,6 +228,11 @@ export interface KolyOptions {
   retry?: { attempts?: number; baseDelayMs?: number; maxDelayMs?: number };
   /** Per-request timeout. Default 180 seconds (a settlement can wait for a block). */
   timeoutMs?: number;
+  /**
+   * Send the wallet address with each paid call (KOLY-PAYER header) so a wallet holding $KOLY is quoted its holder
+   * discount. The payment shows the address anyway. Default true.
+   */
+  holderDiscount?: boolean;
   now?: () => number;
 }
 
@@ -298,6 +311,7 @@ export class Koly {
   private readonly retryBase: number;
   private readonly retryMax: number;
   private readonly timeoutMs: number;
+  private readonly payerHeader: Record<string, string>;
   private readonly now: () => number;
   private reserved = 0n;
   private catalogCache: { at: number; value: Catalog } | null = null;
@@ -338,6 +352,7 @@ export class Koly {
     this.retryBase = options.retry?.baseDelayMs ?? 1_000;
     this.retryMax = options.retry?.maxDelayMs ?? 8_000;
     this.timeoutMs = options.timeoutMs ?? 180_000;
+    this.payerHeader = this.account && options.holderDiscount !== false ? { [HEADER_PAYER]: this.account.address } : {};
   }
 
   /** The wallet address, or null without a wallet. */
@@ -584,29 +599,41 @@ export class Koly {
 
   private specFor(req: PaymentRequirements): RailSpec | null {
     const rail = railOf(req);
-    if (!rail) return null;
+    if (!rail || rail === "koly") return null;
     const spec = this.specs[rail];
     return spec.network === req.network ? spec : null;
   }
 
   /** Requirements on this client's network set and on the given rails only. */
   private offered(required: PaymentRequired, rails: RailId[]): PaymentRequired {
-    return { ...required, accepts: required.accepts.filter((a) => isObject(a) && this.specFor(a) !== null && rails.includes(railOf(a)!)) };
+    return { ...required, accepts: required.accepts.filter((a) => isObject(a) && this.specFor(a) !== null && rails.includes(railOf(a) as RailId)) };
   }
 
   /**
    * The spending policy, checked before anything is signed: (a) the dollar price against the per-call and daily caps,
    * (b) the quote's HYPE rate against the live Hyperliquid price, (c) the HYPE amount against the dollar price at the
-   * quoted rate. Returns the price in 18-decimal dollar units.
+   * quoted rate. A quote with a holder discount must name this wallet; the caps and the amount then use the
+   * discounted price. Returns that price as a decimal string and in 18-decimal dollar units.
    */
-  private async checkQuote(req: PaymentRequirements, spec: RailSpec, skillId: string, maxUsd: bigint | null): Promise<bigint> {
+  private async checkQuote(req: PaymentRequirements, spec: RailSpec, skillId: string, maxUsd: bigint | null): Promise<{ payUsd: string; price: bigint }> {
     const quote = req.extra?.quote;
     if (!isObject(quote) || typeof quote.priceUsd !== "string" || typeof quote.hypeUsd !== "string") {
       throw new KolyError("quote_mismatch", "The payment requirement carries no readable quote", { skill: skillId, network: req.network });
     }
+    let payUsd = quote.priceUsd;
+    if (quote.discountBps !== undefined || quote.holder !== undefined) {
+      const bps = quote.discountBps;
+      if (typeof bps !== "number" || !Number.isInteger(bps) || bps <= 0 || bps > MAX_DISCOUNT_BPS) {
+        throw new KolyError("quote_mismatch", `The quoted holder discount ${JSON.stringify(bps)} is not a valid number of basis points`, { skill: skillId });
+      }
+      if (typeof quote.holder !== "string" || quote.holder.toLowerCase() !== this.account?.address.toLowerCase()) {
+        throw new KolyError("quote_mismatch", "The quote's holder discount is for another wallet", { skill: skillId, holder: quote.holder });
+      }
+      payUsd = discountedUsd(quote.priceUsd, bps);
+    }
     let price: bigint;
     try {
-      price = parseDecimal(quote.priceUsd, USD_DECIMALS);
+      price = parseDecimal(payUsd, USD_DECIMALS);
     } catch {
       throw new KolyError("quote_mismatch", `The quoted price ${JSON.stringify(quote.priceUsd)} is not a dollar amount`, { skill: skillId });
     }
@@ -614,19 +641,19 @@ export class Koly {
     // (a) caps
     const perCall = maxUsd !== null && maxUsd < this.maxPerCall ? maxUsd : this.maxPerCall;
     if (price > perCall) {
-      throw new KolyError("policy_exceeded", `${skillId} costs $${quote.priceUsd}, above the per-call limit of $${fmtUsd(perCall)}`, {
+      throw new KolyError("policy_exceeded", `${skillId} costs $${payUsd}, above the per-call limit of $${fmtUsd(perCall)}`, {
         limit: "per_call",
         skill: skillId,
-        priceUsd: quote.priceUsd,
+        priceUsd: payUsd,
         maxUsdPerCall: fmtUsd(perCall),
       });
     }
     const today = this.todayUnits().units;
     if (today + this.reserved + price > this.maxPerDay) {
-      throw new KolyError("policy_exceeded", `${skillId} costs $${quote.priceUsd}; with $${fmtUsd(today + this.reserved)} spent today that passes the daily limit of $${fmtUsd(this.maxPerDay)}`, {
+      throw new KolyError("policy_exceeded", `${skillId} costs $${payUsd}; with $${fmtUsd(today + this.reserved)} spent today that passes the daily limit of $${fmtUsd(this.maxPerDay)}`, {
         limit: "per_day",
         skill: skillId,
-        priceUsd: quote.priceUsd,
+        priceUsd: payUsd,
         spentTodayUsd: fmtUsd(today),
         inFlightUsd: fmtUsd(this.reserved),
         maxUsdPerDay: fmtUsd(this.maxPerDay),
@@ -672,11 +699,11 @@ export class Koly {
     } catch {
       throw mismatch(`amount ${JSON.stringify(req.amount)} is not an integer`);
     }
-    const expected = usdToBaseUnits(quote.priceUsd, quote.hypeUsd, spec.decimals);
+    const expected = usdToBaseUnits(payUsd, quote.hypeUsd, spec.decimals);
     if (amount !== expected) {
-      throw mismatch(`the amount ${amount} is not $${quote.priceUsd} at $${quote.hypeUsd} per HYPE (expected ${expected})`, { amount: String(amount), expected: String(expected) });
+      throw mismatch(`the amount ${amount} is not $${payUsd} at $${quote.hypeUsd} per HYPE (expected ${expected})`, { amount: String(amount), expected: String(expected) });
     }
-    return price;
+    return { payUsd, price };
   }
 
   private chainClient(rail: "elysium" | "hyperevm"): PayerClient {
@@ -714,7 +741,7 @@ export class Koly {
       if (attempt > 0) await this.sleep(attempt);
       let answer: HttpAnswer;
       try {
-        answer = await this.request("POST", path, body, { [HEADER_PAYMENT_SIGNATURE]: header });
+        answer = await this.request("POST", path, body, { ...this.payerHeader, [HEADER_PAYMENT_SIGNATURE]: header });
       } catch (e) {
         last = { reason: "network_error", detail: (e as Error).message };
         continue;
@@ -761,7 +788,7 @@ export class Koly {
     const maxUsd = options.maxUsd !== undefined ? usd(options.maxUsd, "maxUsd") : null;
     const body = JSON.stringify(input ?? {});
 
-    const first = await this.request("POST", path, body);
+    const first = await this.request("POST", path, body, this.payerHeader);
     if (first.status === 400) throw this.invalidInput(first, skillId);
     if (first.status === 200 && isObject(first.body)) {
       return { ok: true, output: first.body.output as O, run: this.runInfo(skillId, first.body), payment: null, paidUsd: "0", paidHype: "0" };
@@ -793,9 +820,8 @@ export class Koly {
           rails,
         });
       }
-      const rail = railOf(req)!;
-      const price = await this.checkQuote(req, this.specs[rail], skillId, maxUsd);
-      const paidUsd = req.extra.quote.priceUsd;
+      const rail = railOf(req) as RailId;
+      const { payUsd: paidUsd, price } = await this.checkQuote(req, this.specs[rail], skillId, maxUsd);
       const paidHype = formatDecimal(BigInt(req.amount), req.extra.decimals);
 
       this.reserved += price;

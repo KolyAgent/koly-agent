@@ -8,6 +8,7 @@ import { formatUsd } from "../../lib/format.ts";
 import { readLive } from "../../lib/live.ts";
 import { sampleFor } from "../../lib/samples.ts";
 import { MCP_CONFIG, curlTrial } from "../../lib/snippets.ts";
+import { BUYBACK, GOVERNANCE, HOLDER_TIERS, KOLY_TOKEN, percent, tokenLive } from "../../lib/token.ts";
 import type { LiveSnapshot } from "../../server/snapshot.ts";
 
 export const metadata: Metadata = {
@@ -35,6 +36,20 @@ const TOC: { id: string; label: string; children?: { id: string; label: string }
   { id: "errors", label: "Error codes" },
   { id: "trial", label: "Free runs" },
   { id: "status-endpoint", label: "Status" },
+  ...(tokenLive()
+    ? [
+        {
+          id: "koly",
+          label: "$KOLY",
+          children: [
+            { id: "koly-pay", label: "Paying in $KOLY" },
+            { id: "koly-discount", label: "Holder discount" },
+            { id: "koly-endpoints", label: "Token endpoints" },
+            { id: "koly-vote", label: "Signing a vote" },
+          ],
+        },
+      ]
+    : []),
   {
     id: "sdk",
     label: "TypeScript SDK",
@@ -172,6 +187,10 @@ const PAYLOADS = `// PAYMENT-SIGNATURE carries base64(JSON) of a PaymentPayload:
 // the hash of a transfer you already sent, with the quote id as calldata.
 { "transactionHash": "0x…" }
 
+// $KOLY on Elysium: the same two shapes. The transaction calls transfer(payTo, amount)
+// on the $KOLY contract with no HYPE value; for a transactionHash proof the quote id
+// (without 0x) follows the transfer calldata.
+
 // HyperCore: a signed spotSend of the quoted HYPE.
 // Koly submits it to Hyperliquid. No gas.
 {
@@ -180,6 +199,32 @@ const PAYLOADS = `// PAYMENT-SIGNATURE carries base64(JSON) of a PaymentPayload:
               "amount": "…", "time": 1765700000000 },
   "signature": { "r": "0x…", "s": "0x…", "v": 27 }
 }`;
+
+const KOLY_PAYER_CURL = `curl -i -X POST ${SITE_URL}/api/v1/skills/phylax/recipient-check \\
+  -H 'content-type: application/json' \\
+  -H 'KOLY-PAYER: 0xYourPayingAddress' \\
+  -d '{"address":"0x5555555555555555555555555555555555555555"}'`;
+
+const VOTE_SNIPPET = `const types = {
+  Vote: [
+    { name: "proposal", type: "string" },
+    { name: "choice", type: "string" },
+    { name: "voter", type: "address" },
+    { name: "issuedAt", type: "uint256" },
+  ],
+};
+const issuedAt = Math.floor(Date.now() / 1000);
+const signature = await wallet.signTypedData({
+  domain: { name: "Koly Agent", version: "1", chainId: 99901 },
+  types,
+  primaryType: "Vote",
+  message: { proposal: "next-agent-2027-01", choice: "launch-check", voter, issuedAt: BigInt(issuedAt) },
+});
+await fetch("/api/v1/governance/vote", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ proposal: "next-agent-2027-01", choice: "launch-check", voter, issuedAt, signature }),
+});`;
 
 const SDK_QUICK = `import { Koly } from "@kolyagent/sdk";
 import { privateKeyToAccount } from "viem/accounts";
@@ -283,6 +328,14 @@ export default async function DocsPage() {
                 [<code key="c">POST /api/v1/skills/{"{agent}/{skill}"}</code>, "Runs a skill for a payment. Without a payment it answers 402 with the quote."],
                 [<code key="c">POST /api/v1/try/{"{agent}/{skill}"}</code>, "Runs a skill for free, a few times per day per IP."],
                 [<code key="c">GET /api/v1/status</code>, "Rail health, the HYPE price, whether paid calls are open, and the free-run allowance."],
+                ...(tokenLive()
+                  ? [
+                      [<code key="c">GET /api/v1/token</code>, "The $KOLY contract, its live price, the holder tiers and the buyback ledger."],
+                      [<code key="c">GET /api/v1/token/holding</code>, "One address's $KOLY balance, its dollar value, tier and discount."],
+                      [<code key="c">GET /api/v1/governance</code>, "Every proposal, whether it is open, and its count."],
+                      [<code key="c">POST /api/v1/governance/vote</code>, "Records a signed holder vote."],
+                    ]
+                  : []),
               ]}
             />
             <h3 id="catalog">
@@ -419,7 +472,13 @@ export default async function DocsPage() {
               Payment refusal reasons: <code>invalid_payload</code>, <code>invalid_quote</code>, <code>quote_expired</code>, <code>quote_already_used</code>,{" "}
               <code>payment_already_used</code>, <code>invalid_signature</code>, <code>recipient_mismatch</code>, <code>value_mismatch</code>,{" "}
               <code>invalid_transaction</code>, <code>invalid_nonce</code>, <code>fee_too_low</code>, <code>insufficient_funds</code>, <code>invalid_time</code>,{" "}
-              <code>settlement_failed</code>, <code>settlement_pending</code>.
+              <code>settlement_failed</code>, <code>settlement_pending</code>
+              {tokenLive() ? (
+                <>
+                  , <code>discount_not_eligible</code>
+                </>
+              ) : null}
+              .
             </p>
             <p>
               Skill errors inside a <code>502</code>: <code>not_found</code>, <code>upstream_unavailable</code>, <code>timeout</code>, <code>internal_error</code>.
@@ -455,6 +514,57 @@ export default async function DocsPage() {
               The <a href="/status">status page</a> shows the same readings and refreshes them.
             </p>
           </section>
+
+          {tokenLive() ? (
+            <section aria-labelledby="koly">
+              <h2 id="koly">$KOLY</h2>
+              <p>
+                $KOLY (<code>{KOLY_TOKEN.address}</code>, {KOLY_TOKEN.decimals} decimals) is the token of Koly Agent on Elysium. It touches the API in four places: a
+                payment rail, a holder discount, a buyback ledger and holder votes. The <Link href="/token">token page</Link> shows the same numbers for people.
+              </p>
+
+              <h3 id="koly-pay">Paying in $KOLY</h3>
+              <p>
+                While the server can read a $KOLY price, every <code>402</code> lists one more requirement: <code>network</code> is <code>eip155:99901</code>,{" "}
+                <code>asset</code> is the $KOLY contract and <code>extra.name</code> is <code>KOLY</code>. Its <code>amount</code> is the same dollar fee in $KOLY base
+                units at the live Montra price, which the sealed quote records as <code>extra.quote.assetUsd</code>. Pay it with a plain <code>transfer(payTo, amount)</code>{" "}
+                on the contract, signed and sent as <code>transaction</code>, or sent from a browser wallet and proved with <code>transactionHash</code>. Gas is paid in
+                HYPE. A refund of a $KOLY payment is sent in $KOLY. Nothing asks for an approval.
+              </p>
+
+              <h3 id="koly-discount">Holder discount</h3>
+              <p>
+                Send the paying address in a <code>KOLY-PAYER</code> header with the first request. If that address holds enough $KOLY, every requirement in the{" "}
+                <code>402</code> is priced lower and its quote carries <code>discountBps</code> and <code>holder</code>. Such a quote can be paid by that address only;
+                paid from any other, it is refused with <code>discount_not_eligible</code>. Without the header, or below the first tier, the full fee applies. The
+                discount holds on every rail, HYPE included.
+              </p>
+              <Table
+                caption="Holder tiers"
+                head={["Tier", "$KOLY held, in dollars", "Off every paid call"]}
+                rows={HOLDER_TIERS.map((t) => [t.name, `${formatUsd(t.minUsd)} or more`, percent(t.discountBps)])}
+              />
+              <CodeBlock title="curl" code={KOLY_PAYER_CURL} />
+
+              <h3 id="koly-endpoints">Token endpoints</h3>
+              <p>
+                <code>GET /api/v1/token</code> returns the contract, <code>priceUsd</code>, <code>holderTiers</code> and <code>buyback</code>: {percent(BUYBACK.shareBps)}{" "}
+                of fees buys $KOLY {BUYBACK.cadence}, and <code>buyback.ledger</code> lists every $KOLY the buyback wallet received, read from the Elysium explorer.{" "}
+                <code>GET /api/v1/token/holding?address=0x…</code> returns that address&apos;s <code>amount</code>, <code>usd</code>, <code>tier</code>,{" "}
+                <code>discountBps</code> and the <code>next</code> tier. <code>GET /api/v1/governance</code> returns every proposal with its <code>state</code>{" "}
+                (<code>upcoming</code>, <code>open</code> or <code>closed</code>) and <code>tally</code>, in whole $KOLY per option.
+              </p>
+
+              <h3 id="koly-vote">Signing a vote</h3>
+              <p>
+                A vote is EIP-712 typed data signed by the holder, then posted to <code>/api/v1/governance/vote</code>. Domain: name <code>{GOVERNANCE.domain.name}</code>,
+                version <code>{GOVERNANCE.domain.version}</code>, chainId <code>{GOVERNANCE.domain.chainId}</code>. <code>issuedAt</code> is in Unix seconds, and a
+                signature is accepted for {GOVERNANCE.signatureTtlSeconds / 60} minutes. A newer vote from the same address replaces the older one. A vote weighs the
+                lower of the $KOLY held when it was cast and when it is counted; the first count after a vote closes is final.
+              </p>
+              <CodeBlock title="Vote" code={VOTE_SNIPPET} />
+            </section>
+          ) : null}
 
           <section aria-labelledby="sdk">
             <h2 id="sdk">TypeScript SDK</h2>

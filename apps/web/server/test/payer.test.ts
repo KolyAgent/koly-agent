@@ -6,6 +6,7 @@ import { buyer, QUOTE_KEY, seller } from "../../../../packages/pay/test/helpers.
 import { payerAuthMessage } from "../../lib/payer-auth.ts";
 import { loadConfig } from "../config.ts";
 import type { App } from "../handlers.ts";
+import { GovernanceStore } from "../governance.ts";
 import { FailureLimiter, ResultCache, TrialLimiter } from "../limits.ts";
 import { handlePayerHistory, type PayerHistory } from "../payer.ts";
 import { Refunder } from "../refunds.ts";
@@ -36,7 +37,7 @@ async function setup() {
     results: new ResultCache(),
     inFlight: new Map(),
     payments,
-    ownerGuard: new FailureLimiter(),
+    ownerGuard: new FailureLimiter(), token: null, governance: new GovernanceStore(null),
   };
   return { app, now };
 }

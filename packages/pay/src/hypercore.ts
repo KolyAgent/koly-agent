@@ -2,7 +2,7 @@ import { getAddress, recoverTypedDataAddress, serializeSignature, zeroAddress } 
 import { parseDecimal, parseDecimalLenient } from "./amounts.ts";
 import type { HyperCoreRailSpec } from "./networks.ts";
 import type { PaymentRecord, PaymentStore } from "./store.ts";
-import type { Address, ErrorCode, Hex, PaymentRequirements, SettleResult, SpotSendAction, SpotSendPayload, VerifyResult } from "./types.ts";
+import { holderMismatch, type Address, type ErrorCode, type Hex, type PaymentRequirements, type SettleResult, type SpotSendAction, type SpotSendPayload, type VerifyResult } from "./types.ts";
 
 // Rail "hypercore-spot-send": the buyer signs a HyperCore spotSend of HYPE to payTo. The signing format is the one
 // in Hyperliquid's own SDK (hyperliquid-python-sdk, utils/signing.py: SPOT_TRANSFER_SIGN_TYPES and
@@ -102,6 +102,7 @@ export async function checkSpotSend(payload: unknown, req: PaymentRequirements, 
   const fail = (reason: ErrorCode, detail?: string): Checked => ({ ok: false, reason, detail, payer });
 
   if (action.hyperliquidChain !== spec.hyperliquidChain) return fail("invalid_network", `hyperliquidChain must be ${spec.hyperliquidChain}`);
+  if (holderMismatch(req, payer)) return fail("discount_not_eligible", "the discounted quote was issued to another address");
   if (action.token !== spec.token) return fail("invalid_payload", `token must be ${spec.token}`);
   if (action.destination.toLowerCase() !== req.payTo.toLowerCase()) return fail("recipient_mismatch");
   let amount: bigint;

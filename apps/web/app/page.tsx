@@ -7,10 +7,12 @@ import { FlowDiagram } from "../components/FlowDiagram.tsx";
 import { HeroCoin } from "../components/HeroCoin.tsx";
 import { RailsHeading, RailsTable } from "../components/LiveRails.tsx";
 import { AgentShelf } from "../components/AgentShelf.tsx";
+import { KolyBand } from "../components/KolyBand.tsx";
 import { BRAND } from "../lib/brand.ts";
 import { allSkillViews, CATALOG, catalogPriceRange, findSkill } from "../lib/catalog.ts";
 import { formatUsd } from "../lib/format.ts";
 import { MCP_CONFIG, sdkSnippet } from "../lib/snippets.ts";
+import { BUYBACK, percent, tokenLive } from "../lib/token.ts";
 
 export const metadata = {
   alternates: { canonical: "/" },
@@ -112,6 +114,20 @@ const FAQ: { q: string; a: ReactNode }[] = [
       </>
     ),
   },
+  ...(tokenLive()
+    ? [
+        {
+          q: "What is $KOLY for?",
+          a: (
+            <>
+              $KOLY is the token of Koly Agent, on Elysium. You can pay for any call with it, holding it lowers every fee, and holders vote on what Koly
+              builds next. {percent(BUYBACK.shareBps)} of fees buys it back. The <Link href="/token">token page</Link> has the contract, your tier and
+              every buyback.
+            </>
+          ),
+        },
+      ]
+    : []),
   {
     q: "Is this financial advice?",
     a: "No. Answers describe what public chain and market data show at the moment of the call. What to do with them is your decision.",
@@ -282,6 +298,8 @@ export default function Home() {
           </p>
         </div>
       </section>
+
+      <KolyBand />
 
       <section className="band" id="agent" aria-labelledby="code-title">
         <div className="wrap">

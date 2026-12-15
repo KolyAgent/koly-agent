@@ -7,6 +7,8 @@ import { dirname } from "node:path";
 export interface PaymentRecord {
   status: "claimed" | "settled" | "failed" | "pending";
   network: string;
+  /** The asset paid: the zero address for native HYPE, the token contract for a token. Missing on old records (HYPE). */
+  asset?: string;
   payer?: string;
   transaction?: string;
   amount?: string;

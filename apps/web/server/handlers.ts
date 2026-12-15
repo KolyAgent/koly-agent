@@ -1,8 +1,25 @@
 import { createHash } from "node:crypto";
-import { decodeHeader, encodeHeader, explorerTxUrl, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE, MAINNET_RAILS, TESTNET_RAILS, type PaymentPayload, type RailId, type SettleResult } from "@kolyagent/pay";
+import { getAddress, isAddress, type Address } from "viem";
+import {
+  decodeHeader,
+  encodeHeader,
+  explorerTxUrl,
+  HEADER_PAYMENT_REQUIRED,
+  HEADER_PAYMENT_RESPONSE,
+  HEADER_PAYMENT_SIGNATURE,
+  MAINNET_RAILS,
+  NATIVE_ASSET,
+  TESTNET_RAILS,
+  type PaymentPayload,
+  type RailId,
+  type RailSpec,
+  type SettleResult,
+} from "@kolyagent/pay";
 import type { Charge, HypeFacilitator, MemoryStore, PriceFeed } from "@kolyagent/pay/server";
 import { inputJsonSchema, runSkill, type AgentDef, type RuntimeDeps, type SkillDef } from "@kolyagent/skills";
 import type { ServerConfig } from "./config.ts";
+import type { GovernanceStore } from "./governance.ts";
+import type { TokenService } from "./token.ts";
 import type { Refunder, RefundResult } from "./refunds.ts";
 import { clientIp, type FailureLimiter, type ResultCache, type TrialLimiter } from "./limits.ts";
 
@@ -24,7 +41,13 @@ export interface App {
   payments: MemoryStore | null;
   /** Failed owner-token attempts per client. */
   ownerGuard: FailureLimiter;
+  /** $KOLY: balances, holder tiers, buybacks. Null while no token is set. */
+  token: TokenService | null;
+  governance: GovernanceStore;
 }
+
+/** Header naming the address that will pay, so the 402 can carry its $KOLY holder discount. */
+export const HEADER_PAYER = "KOLY-PAYER";
 
 /** What a skill run needs from the server: the network, the chain clients and any third-party keys. */
 export type AppDeps = RuntimeDeps;
@@ -45,7 +68,7 @@ const MAX_BODY = 64 * 1024;
 const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
-  "access-control-allow-headers": `content-type, ${HEADER_PAYMENT_SIGNATURE}`,
+  "access-control-allow-headers": `content-type, ${HEADER_PAYMENT_SIGNATURE}, KOLY-PAYER`,
   "access-control-expose-headers": `${HEADER_PAYMENT_REQUIRED}, ${HEADER_PAYMENT_RESPONSE}`,
 };
 
@@ -61,14 +84,19 @@ export function preflight(): Response {
   return new Response(null, { status: 204, headers: CORS });
 }
 
-function railSpecs(app: App) {
-  return app.config.network === "mainnet" ? MAINNET_RAILS : TESTNET_RAILS;
+/** The spec of a rail on this server's network; null for $KOLY while no token is set. */
+export function railSpec(app: App, id: RailId): RailSpec | null {
+  if (id === "koly") return app.token?.spec ?? null;
+  return (app.config.network === "mainnet" ? MAINNET_RAILS : TESTNET_RAILS)[id];
 }
 
-/** The rails this server takes payment on (KOLY_RAILS), in its order of preference. */
+/** The rails this server takes payment on (KOLY_RAILS, then $KOLY when a token is set), in its order of preference. */
 export function offeredRails(app: App): { id: RailId; network: string; label: string }[] {
-  const specs = railSpecs(app);
-  return app.config.rails.map((id) => ({ id, network: specs[id].network, label: specs[id].label }));
+  const ids: RailId[] = [...app.config.rails, ...(app.token ? (["koly"] as const) : [])];
+  return ids.flatMap((id) => {
+    const spec = railSpec(app, id);
+    return spec ? [{ id, network: spec.network, label: spec.label }] : [];
+  });
 }
 
 function findSkill(app: App, agent: string, skill: string): SkillDef | null {
@@ -140,21 +168,32 @@ export async function handleStatus(app: App): Promise<Response> {
   });
 }
 
-function railOfNetwork(app: App, network: string): RailId | null {
-  const specs = railSpecs(app);
-  return (Object.keys(specs) as RailId[]).find((r) => specs[r].network === network) ?? null;
+/** The rail of a payment. Elysium carries HYPE and $KOLY, so the asset tells them apart. */
+export function railOfPayment(app: App, network: string, asset: string | undefined): RailId | null {
+  if (app.token && asset && asset.toLowerCase() === app.token.spec.token.toLowerCase() && network === app.token.spec.network) return "koly";
+  if (asset && asset.toLowerCase() !== NATIVE_ASSET && !asset.startsWith("HYPE:")) return null;
+  const specs = app.config.network === "mainnet" ? MAINNET_RAILS : TESTNET_RAILS;
+  return (Object.keys(specs) as (keyof typeof specs)[]).find((r) => specs[r].network === network) ?? null;
 }
 
-function paymentInfo(app: App, s: SettleResult) {
-  const rail = railOfNetwork(app, s.network);
+function paymentInfo(app: App, s: SettleResult, asset: string | undefined) {
+  const rail = railOfPayment(app, s.network, asset);
+  const spec = rail ? railSpec(app, rail) : null;
   return {
     network: s.network,
     rail,
     transaction: s.transaction,
     amount: s.amount ?? null,
+    asset: asset ?? null,
     payer: s.payer ?? null,
-    explorer: rail && s.transaction ? explorerTxUrl(railSpecs(app)[rail], s.transaction) : null,
+    explorer: spec && s.transaction ? explorerTxUrl(spec, s.transaction) : null,
   };
+}
+
+/** The payer named in KOLY-PAYER, when it is an address. */
+function namedPayer(req: Request): Address | undefined {
+  const v = req.headers.get(HEADER_PAYER)?.trim();
+  return v && isAddress(v, { strict: false }) ? getAddress(v) : undefined;
 }
 
 export async function handleSkill(app: App, req: Request, agent: string, skillName: string): Promise<Response> {
@@ -170,9 +209,10 @@ export async function handleSkill(app: App, req: Request, agent: string, skillNa
   const charge: Charge = { resource, url: `${app.config.publicUrl}${resource}`, description: `${skill.name}: ${skill.summary}`, priceUsd: skill.priceUsd, payTo: app.config.payTo };
   const header = req.headers.get(HEADER_PAYMENT_SIGNATURE);
   const facilitator = app.facilitator;
+  const holder = namedPayer(req);
 
   const required = async (error?: string, settle?: SettleResult): Promise<Response> => {
-    const pr = await facilitator.paymentRequired(charge, error);
+    const pr = await facilitator.paymentRequired(charge, error, { holder });
     const headers: Record<string, string> = { [HEADER_PAYMENT_REQUIRED]: encodeHeader(pr) };
     if (settle) headers[HEADER_PAYMENT_RESPONSE] = encodeHeader(settle);
     return json(402, pr, headers);
@@ -208,7 +248,7 @@ export async function handleSkill(app: App, req: Request, agent: string, skillNa
     if (!settled.success) return required(settled.errorReason ?? "settlement_failed", settled);
 
     const result = await run(app, skill, body.value);
-    const payment = paymentInfo(app, settled);
+    const payment = paymentInfo(app, settled, payload.accepted?.asset);
     const headers = { [HEADER_PAYMENT_RESPONSE]: encodeHeader(settled) };
     if (result.ok) return { status: 200, body: { ok: true, skill: skill.id, output: result.output, ms: result.ms, payment }, headers };
 

@@ -1,9 +1,11 @@
 import { getAddress } from "viem";
-import { formatDecimal, usdToBaseUnits } from "./amounts.ts";
+import { discountedUsd, MAX_DISCOUNT_BPS, formatDecimal, usdToBaseUnits } from "./amounts.ts";
+
+export { discountedUsd, MAX_DISCOUNT_BPS };
 import { isNativeTxHashPayload, resumeNativeTx, settleNativeTx, settleNativeTxHash, verifyNativeTx, type EvmClient } from "./evm.ts";
 import { resumeSpotSend, settleSpotSend, verifySpotSend, type HyperCoreApi } from "./hypercore.ts";
-import { NATIVE_ASSET, type EvmRailSpec, type HyperCoreRailSpec, type RailId } from "./networks.ts";
-import type { PriceFeed } from "./price.ts";
+import { NATIVE_ASSET, type EvmRailSpec, type HyperCoreRailSpec, type RailId, type TokenRailSpec } from "./networks.ts";
+import type { PriceFeed, TokenPriceFeed } from "./price.ts";
 import { newQuoteId, quoteIsAuthentic, quoteKeyFrom, sealQuote } from "./quote.ts";
 import type { PaymentRecord, PaymentStore } from "./store.ts";
 import { X402_VERSION, type Address, type ErrorCode, type PaymentPayload, type PaymentRequired, type PaymentRequirements, type SettleResult, type VerifyResult } from "./types.ts";
@@ -12,7 +14,10 @@ export interface FacilitatorRails {
   elysium?: { spec: EvmRailSpec; client: EvmClient };
   hyperevm?: { spec: EvmRailSpec; client: EvmClient };
   hypercore?: { spec: HyperCoreRailSpec; api: HyperCoreApi };
+  /** $KOLY on Elysium, priced by its own feed. */
+  koly?: { spec: TokenRailSpec; client: EvmClient; price: TokenPriceFeed };
 }
+
 
 export interface FacilitatorOptions {
   rails: FacilitatorRails;
@@ -22,8 +27,13 @@ export interface FacilitatorOptions {
   priceFeed: PriceFeed;
   /** How long a 402 quote stays payable. Default 120 seconds. */
   quoteTtlSeconds?: number;
-  /** Rails listed in this order in `accepts`. Default: elysium, hyperevm, hypercore. */
+  /** Rails listed in this order in `accepts`. Default: elysium, hyperevm, hypercore, koly. */
   order?: RailId[];
+  /**
+   * Holder discount for an address, in basis points (0 = none). Asked when the caller names the address that will
+   * pay; the quote is then sealed to that address. A failing lookup means no discount, never a failed quote.
+   */
+  discount?: (holder: Address) => Promise<number>;
   now?: () => number;
   receiptTimeoutMs?: number;
 }
@@ -52,34 +62,58 @@ export class HypeFacilitator {
   constructor(options: FacilitatorOptions) {
     this.opts = options;
     this.key = quoteKeyFrom(options.quoteKey);
-    if (!options.rails.elysium && !options.rails.hyperevm && !options.rails.hypercore) throw new Error("At least one payment rail is required");
+    if (!options.rails.elysium && !options.rails.hyperevm && !options.rails.hypercore && !options.rails.koly) throw new Error("At least one payment rail is required");
   }
 
   private nowMs(): number {
     return (this.opts.now ?? Date.now)();
   }
 
-  private railFor(network: string) {
+  /** The rail a requirement is for. Elysium carries two (HYPE and $KOLY), so the asset decides between them. */
+  private railFor(network: string, asset: string) {
     const r = this.opts.rails;
+    const a = String(asset).toLowerCase();
+    if (r.koly && r.koly.spec.network === network && r.koly.spec.token.toLowerCase() === a) return { kind: "evm" as const, spec: r.koly.spec, client: r.koly.client };
+    if (a !== NATIVE_ASSET && r.hypercore?.spec.network !== network) return null;
     if (r.elysium?.spec.network === network) return { kind: "evm" as const, ...r.elysium };
     if (r.hyperevm?.spec.network === network) return { kind: "evm" as const, ...r.hyperevm };
     if (r.hypercore?.spec.network === network) return { kind: "core" as const, ...r.hypercore };
     return null;
   }
 
-  /** The 402 body for a charge: one requirement per configured rail, each with its own sealed quote. */
-  async paymentRequired(charge: Charge, error?: string): Promise<PaymentRequired> {
+  private async discountFor(holder: Address | undefined): Promise<number> {
+    if (!holder || !this.opts.discount) return 0;
+    const bps = await this.opts.discount(holder).catch(() => 0);
+    return Number.isInteger(bps) && bps > 0 ? Math.min(bps, MAX_DISCOUNT_BPS) : 0;
+  }
+
+  /**
+   * The 402 body for a charge: one requirement per configured rail, each with its own sealed quote. Name the
+   * `holder` that will pay to get its holder discount; that quote can then be paid by that address only.
+   */
+  async paymentRequired(charge: Charge, error?: string, opts: { holder?: Address } = {}): Promise<PaymentRequired> {
     const hypeUsd = await this.opts.priceFeed.hypeUsd();
     const issuedAt = Math.floor(this.nowMs() / 1000);
     const ttl = this.opts.quoteTtlSeconds ?? 120;
     const payTo = getAddress(charge.payTo);
-    const order = this.opts.order ?? ["elysium", "hyperevm", "hypercore"];
+    const holder = opts.holder ? getAddress(opts.holder) : undefined;
+    const discountBps = await this.discountFor(holder);
+    const payUsd = discountedUsd(charge.priceUsd, discountBps);
+    const order = this.opts.order ?? ["elysium", "hyperevm", "hypercore", "koly"];
     const accepts: PaymentRequirements[] = [];
     for (const id of order) {
       const rail = this.opts.rails[id];
       if (!rail) continue;
       const spec = rail.spec;
-      const amount = usdToBaseUnits(charge.priceUsd, hypeUsd, spec.decimals).toString();
+      let rate = hypeUsd;
+      let assetUsd: string | undefined;
+      if (spec.method === "erc20-tx") {
+        // Without a token price the other rails still work: leave this one out of the 402.
+        const price = await (rail as NonNullable<FacilitatorRails["koly"]>).price.tokenUsd().catch(() => null);
+        if (!price) continue;
+        rate = assetUsd = price;
+      }
+      const amount = usdToBaseUnits(payUsd, rate, spec.decimals).toString();
       const req: Omit<PaymentRequirements, "extra"> & { extra: Omit<PaymentRequirements["extra"], "quote"> } = {
         scheme: "exact",
         network: spec.network,
@@ -87,9 +121,18 @@ export class HypeFacilitator {
         asset: spec.method === "native-tx" ? NATIVE_ASSET : spec.token,
         payTo,
         maxTimeoutSeconds: ttl,
-        extra: { assetTransferMethod: spec.method, name: "HYPE", decimals: spec.decimals },
+        extra: { assetTransferMethod: spec.method, name: spec.method === "erc20-tx" ? spec.symbol : "HYPE", decimals: spec.decimals },
       };
-      const quote = { id: newQuoteId(), resource: charge.resource, priceUsd: charge.priceUsd, hypeUsd, issuedAt, expiresAt: issuedAt + ttl };
+      const quote = {
+        id: newQuoteId(),
+        resource: charge.resource,
+        priceUsd: charge.priceUsd,
+        hypeUsd,
+        ...(assetUsd ? { assetUsd } : {}),
+        ...(discountBps && holder ? { discountBps, holder } : {}),
+        issuedAt,
+        expiresAt: issuedAt + ttl,
+      };
       const full = { ...req, extra: { ...req.extra, quote: { ...quote, mac: "0x" as const } } } as PaymentRequirements;
       full.extra.quote.mac = sealQuote(this.key, quote, full);
       accepts.push(full);
@@ -104,7 +147,7 @@ export class HypeFacilitator {
     if (p.x402Version !== X402_VERSION) return { ok: false, reason: "invalid_x402_version" };
     const req = p.accepted;
     if (req.scheme !== "exact") return { ok: false, reason: "invalid_scheme" };
-    const rail = this.railFor(req.network);
+    const rail = this.railFor(req.network, req.asset);
     if (!rail) return { ok: false, reason: "invalid_network" };
     const expectedMethod = rail.spec.method;
     const expectedAsset = rail.spec.method === "native-tx" ? NATIVE_ASSET : rail.spec.token;
@@ -127,9 +170,9 @@ export class HypeFacilitator {
   async verify(payload: unknown, charge: Charge): Promise<VerifyResult> {
     const env = await this.checkEnvelope(payload, charge);
     if (!env.ok) return { isValid: false, invalidReason: env.reason, detail: env.detail };
-    const rail = this.railFor(env.requirements.network)!;
+    const rail = this.railFor(env.requirements.network, env.requirements.asset)!;
     if (rail.kind === "evm" && isNativeTxHashPayload(env.payload.payload)) return { isValid: false, invalidReason: "invalid_payload", detail: "a transaction hash is checked when it is settled; call settle" };
-    if (rail.kind === "evm") return verifyNativeTx(env.payload.payload, env.requirements, rail.spec as EvmRailSpec, rail.client as EvmClient);
+    if (rail.kind === "evm") return verifyNativeTx(env.payload.payload, env.requirements, rail.spec as EvmRailSpec | TokenRailSpec, rail.client as EvmClient);
     return verifySpotSend(env.payload.payload, env.requirements, rail.spec as HyperCoreRailSpec, rail.api as HyperCoreApi, this.nowMs());
   }
 
@@ -138,11 +181,11 @@ export class HypeFacilitator {
     const env = await this.checkEnvelope(payload, charge, { allowPending: true });
     if (!env.ok) return { success: false, network: (payload as PaymentPayload | null)?.accepted?.network ?? "", transaction: "", errorReason: env.reason, detail: env.detail };
     const req = env.requirements;
-    const rail = this.railFor(req.network)!;
+    const rail = this.railFor(req.network, req.asset)!;
     const claimKeys = [`quote:${req.extra.quote.id.toLowerCase()}`];
     if (env.pending) return this.resume(env.payload, req, rail, env.pending, claimKeys, charge);
     if (rail.kind === "evm" && isNativeTxHashPayload(env.payload.payload)) {
-      return settleNativeTxHash(env.payload.payload, req, rail.spec as EvmRailSpec, rail.client as EvmClient, {
+      return settleNativeTxHash(env.payload.payload, req, rail.spec as EvmRailSpec | TokenRailSpec, rail.client as EvmClient, {
         store: this.opts.store,
         claimKeys,
         resource: charge.resource,
@@ -151,7 +194,7 @@ export class HypeFacilitator {
       });
     }
     if (rail.kind === "evm") {
-      return settleNativeTx(env.payload.payload, req, rail.spec as EvmRailSpec, rail.client as EvmClient, {
+      return settleNativeTx(env.payload.payload, req, rail.spec as EvmRailSpec | TokenRailSpec, rail.client as EvmClient, {
         store: this.opts.store,
         claimKeys,
         resource: charge.resource,
@@ -171,7 +214,7 @@ export class HypeFacilitator {
       const opts = { store: this.opts.store, claimKeys, resource: charge.resource, receiptTimeoutMs: this.opts.receiptTimeoutMs, now: () => this.nowMs() };
       if (rail.kind === "evm") {
         if (isNativeTxHashPayload(payload.payload)) return { success: false, network: req.network, transaction: "", errorReason: "quote_already_used" };
-        return await resumeNativeTx(payload.payload, req, rail.spec as EvmRailSpec, rail.client as EvmClient, record, opts);
+        return await resumeNativeTx(payload.payload, req, rail.spec as EvmRailSpec | TokenRailSpec, rail.client as EvmClient, record, opts);
       }
       return await resumeSpotSend(payload.payload, req, rail.spec as HyperCoreRailSpec, rail.api as HyperCoreApi, record, opts);
     } finally {
@@ -180,7 +223,7 @@ export class HypeFacilitator {
   }
 }
 
-/** Human-readable amount of a requirement, e.g. "0.000322 HYPE". */
+/** Human-readable amount of a requirement, e.g. "0.000322 HYPE" or "1520.4 KOLY". */
 export function displayAmount(req: PaymentRequirements): string {
-  return `${formatDecimal(BigInt(req.amount), req.extra.decimals)} HYPE`;
+  return `${formatDecimal(BigInt(req.amount), req.extra.decimals)} ${req.extra.name || "HYPE"}`;
 }

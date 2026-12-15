@@ -1,9 +1,10 @@
 // Wire types. They follow x402 v2 (https://github.com/coinbase/x402, specs/x402-specification-v2.md) with two
-// transfer methods for HYPE, which has no EIP-3009 authorization:
+// transfer methods for HYPE, which has no EIP-3009 authorization, and one for the $KOLY token:
 //   - "native-tx": the buyer signs a plain HYPE transfer on an EVM chain (Elysium or HyperEVM) and the seller's
 //     facilitator broadcasts it. The signature binds the recipient, the amount and the chain.
 //   - "hypercore-spot-send": the buyer signs a HyperCore spotSend action for HYPE and the facilitator submits it to
 //     the Hyperliquid API. The signature binds the destination, the token, the amount and the time.
+//   - "erc20-tx": like "native-tx", but the transaction calls transfer(payTo, amount) on the token contract.
 
 export type Address = `0x${string}`;
 export type Hex = `0x${string}`;
@@ -14,7 +15,7 @@ export const HEADER_PAYMENT_REQUIRED = "PAYMENT-REQUIRED";
 export const HEADER_PAYMENT_SIGNATURE = "PAYMENT-SIGNATURE";
 export const HEADER_PAYMENT_RESPONSE = "PAYMENT-RESPONSE";
 
-export type TransferMethod = "native-tx" | "hypercore-spot-send";
+export type TransferMethod = "native-tx" | "hypercore-spot-send" | "erc20-tx";
 
 /** The price and its HYPE conversion, fixed when the 402 is issued and sealed with the seller's quote key. */
 export interface Quote {
@@ -26,6 +27,12 @@ export interface Quote {
   priceUsd: string;
   /** HYPE price in US dollars used for the conversion, as a decimal string. */
   hypeUsd: string;
+  /** For a token rail: the token's price in US dollars used for the conversion. */
+  assetUsd?: string;
+  /** Holder discount in basis points (1000 = 10%), granted to `holder` only. The amount is already reduced. */
+  discountBps?: number;
+  /** The address that qualified for the discount. Only a payment from this address may use the quote. */
+  holder?: Address;
   /** Unix seconds. */
   issuedAt: number;
   /** Unix seconds. A payment arriving later is refused. */
@@ -34,19 +41,26 @@ export interface Quote {
   mac: Hex;
 }
 
+/** True when the quote carries a holder discount that `payer` may not use. */
+export function holderMismatch(req: PaymentRequirements, payer: string): boolean {
+  const holder = req.extra?.quote?.holder;
+  return !!holder && holder.toLowerCase() !== payer.toLowerCase();
+}
+
 export interface PaymentRequirements {
   scheme: "exact";
   /** CAIP-2 for the EVM rails (eip155:99901, eip155:999), "hypercore:mainnet" or "hypercore:testnet" for HyperCore. */
   network: string;
-  /** Base units: wei (18 decimals) on the EVM rails, 8 decimals on HyperCore. */
+  /** Base units: wei (18 decimals) on the EVM rails, 8 decimals on HyperCore, the token's decimals for a token. */
   amount: string;
-  /** The zero address for native HYPE on the EVM rails; the HyperCore token string (HYPE:0x…) on HyperCore. */
+  /** The zero address for native HYPE on the EVM rails; the HyperCore token string (HYPE:0x…) on HyperCore; the token contract for "erc20-tx". */
   asset: string;
   payTo: Address;
   maxTimeoutSeconds: number;
   extra: {
     assetTransferMethod: TransferMethod;
-    name: "HYPE";
+    /** "HYPE", or the token's symbol. */
+    name: string;
     decimals: number;
     quote: Quote;
   };
@@ -119,6 +133,7 @@ export type ErrorCode =
   | "payment_already_used"
   | "invalid_signature"
   | "recipient_mismatch"
+  | "discount_not_eligible"
   | "value_mismatch"
   | "invalid_transaction"
   | "invalid_nonce"

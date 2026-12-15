@@ -2,11 +2,16 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Hex, PaymentRequirements, Quote } from "./types.ts";
 
 // A quote is stateless: the seller seals it with an HMAC key, so the buyer can carry it back unchanged but cannot
-// alter the price, the HYPE rate, the recipient, the resource or the expiry.
+// alter the price, the HYPE or token rate, the discount and its holder, the recipient, the resource or the expiry.
 
 const QUOTE_DOMAIN = "x402-hype-quote/v1";
 
 function canonical(quote: Omit<Quote, "mac">, req: Pick<PaymentRequirements, "network" | "amount" | "asset" | "payTo" | "extra">): string {
+  // Token price and holder discount are sealed too. They are appended only when present, so a plain HYPE quote
+  // seals exactly as before.
+  const optional: unknown[] = [];
+  if (quote.assetUsd !== undefined) optional.push("assetUsd", quote.assetUsd);
+  if (quote.discountBps !== undefined || quote.holder !== undefined) optional.push("discount", quote.discountBps ?? 0, (quote.holder ?? "").toLowerCase());
   return JSON.stringify([
     QUOTE_DOMAIN,
     quote.id.toLowerCase(),
@@ -21,6 +26,7 @@ function canonical(quote: Omit<Quote, "mac">, req: Pick<PaymentRequirements, "ne
     req.payTo.toLowerCase(),
     req.extra.assetTransferMethod,
     req.extra.decimals,
+    ...optional,
   ]);
 }
 

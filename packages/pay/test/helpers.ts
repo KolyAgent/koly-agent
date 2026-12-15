@@ -1,3 +1,4 @@
+import { encodeAbiParameters, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { EvmClient } from "../src/evm.ts";
 import type { HyperCoreApi } from "../src/hypercore.ts";
@@ -18,10 +19,31 @@ export interface FakeChain {
   sendError: string | null;
   receiptStatus: "success" | "reverted" | "timeout";
   sent: string[];
+  /** What balanceOf answers for any owner. */
+  tokenBalance: bigint;
+  /** Mined transactions by hash, for hash proofs: what getTransaction returns. */
+  mined: Record<string, { from: string; to: string | null; value: bigint; input: Hex; chainId?: number }>;
+  /** Logs of every receipt. */
+  receiptLogs: { address: string; topics: Hex[]; data: Hex }[];
 }
 
+const BALANCE_OF = "0x70a08231";
+
 export function fakeChain(over: Partial<FakeChain> = {}): FakeChain {
-  return { chainId: 99901, nonce: 3, balance: 10n ** 18n, baseFee: 500_000_000n, callReverts: false, sendError: null, receiptStatus: "success", sent: [], ...over };
+  return {
+    chainId: 99901,
+    nonce: 3,
+    balance: 10n ** 18n,
+    baseFee: 500_000_000n,
+    callReverts: false,
+    sendError: null,
+    receiptStatus: "success",
+    sent: [],
+    tokenBalance: 10n ** 24n,
+    mined: {},
+    receiptLogs: [],
+    ...over,
+  };
 }
 
 /** An EvmClient and PayerClient over in-memory chain state. */
@@ -30,12 +52,18 @@ export function fakeEvmClient(state: FakeChain): EvmClient & PayerClient {
     getChainId: async () => state.chainId,
     getTransactionCount: async () => state.nonce,
     getBalance: async () => state.balance,
-    getBlock: async () => ({ baseFeePerGas: state.baseFee }),
+    getBlock: async () => ({ baseFeePerGas: state.baseFee, timestamp: 1_797_000_000n }),
     estimateFeesPerGas: async () => ({ maxFeePerGas: state.baseFee * 2n, maxPriorityFeePerGas: 0n }),
     estimateGas: async () => 21_000n,
-    call: async () => {
+    call: async ({ data }: { data?: Hex }) => {
+      if (data?.startsWith(BALANCE_OF)) return { data: encodeAbiParameters([{ type: "uint256" }], [state.tokenBalance]) };
       if (state.callReverts) throw new Error("execution reverted");
       return { data: undefined };
+    },
+    getTransaction: async ({ hash }: { hash: string }) => {
+      const tx = state.mined[hash.toLowerCase()];
+      if (!tx) throw new Error("not found");
+      return tx;
     },
     sendRawTransaction: async ({ serializedTransaction }: { serializedTransaction: string }) => {
       if (state.sendError) throw new Error(state.sendError);
@@ -44,7 +72,7 @@ export function fakeEvmClient(state: FakeChain): EvmClient & PayerClient {
     },
     waitForTransactionReceipt: async () => {
       if (state.receiptStatus === "timeout") throw new Error("timed out");
-      return { status: state.receiptStatus };
+      return { status: state.receiptStatus, blockNumber: 1n, logs: state.receiptLogs };
     },
   };
   return client as unknown as EvmClient & PayerClient;

@@ -8,7 +8,7 @@ import { createContext, createElement, useContext, useEffect, useState, type Rea
 
 export interface LiveCatalog {
   hypeUsd: string | null;
-  rails: { id: "elysium" | "hyperevm" | "hypercore"; network: string; label: string }[];
+  rails: { id: "elysium" | "hyperevm" | "hypercore" | "koly"; network: string; label: string }[];
 }
 
 export type LiveState = { state: "loading" } | { state: "ready"; data: LiveCatalog } | { state: "error" };

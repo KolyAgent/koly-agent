@@ -1,22 +1,24 @@
 "use client";
 
-import { useId, useMemo, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useState, type KeyboardEvent } from "react";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import type { EIP1193Provider } from "viem";
 import { useAccount } from "wagmi";
 import { payAndCall, tryFree, WalletError, type PaidResult, type PayStage } from "../lib/wallet.ts";
 import { useMounted } from "../lib/client-state.ts";
 import { formatUsd, shortHex } from "../lib/format.ts";
+import { percent } from "../lib/token.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
 import { pretty } from "./json.tsx";
 import { useLiveCatalog } from "./useCatalog.ts";
 
-type Rail = "elysium" | "hyperevm" | "hypercore";
+type Rail = "elysium" | "hyperevm" | "hypercore" | "koly";
 
 const RAILS: { id: Rail; label: string; how: string }[] = [
   { id: "hypercore", label: "HyperCore", how: "You sign a spotSend from your spot balance. No gas." },
   { id: "elysium", label: "Elysium", how: "Your wallet sends a HYPE transfer on Elysium. Gas in HYPE." },
   { id: "hyperevm", label: "HyperEVM", how: "Your wallet sends a HYPE transfer on HyperEVM. Gas in HYPE." },
+  { id: "koly", label: "$KOLY", how: "Your wallet sends $KOLY on Elysium at the live price. Gas in HYPE." },
 ];
 
 const EVM_STAGES: [PayStage, string][] = [
@@ -45,7 +47,8 @@ const STAGE_TEXT: Record<PayStage, string> = {
 
 const REFUSALS: Record<string, string> = {
   quote_expired: "The quote ran out before the payment arrived. A quote holds for 120 seconds.",
-  insufficient_funds: "The paying wallet has too little HYPE on this rail.",
+  insufficient_funds: "The paying wallet has too little HYPE (or $KOLY) on this rail.",
+  discount_not_eligible: "The discounted quote was made for another wallet. Pay from the wallet you connected.",
   quote_already_used: "That quote has already paid for another call.",
   payment_already_used: "That payment has already been used for another call.",
   invalid_signature: "The signature does not belong to the paying wallet.",
@@ -243,7 +246,9 @@ export function SkillConsole({ agent, slug, skillId, priceUsd, endpoint, example
   }, [text]);
 
   const offered = live.state === "ready" && live.data.rails.length > 0 ? new Set(live.data.rails.map((r) => r.id)) : null;
-  const railOk = (r: Rail) => !offered || offered.has(r);
+  // $KOLY shows only once the server says it takes it; the HYPE rails show until the server says otherwise.
+  const railOk = (r: Rail) => (r === "koly" ? !!offered?.has(r) : !offered || offered.has(r));
+  const discount = useHolderDiscount(offered?.has("koly") && walletReady ? address! : null);
   const shownRails = RAILS.filter((r) => railOk(r.id));
   const firstOffered = shownRails[0]?.id;
   // Once the server says which rails it takes, a choice it does not take falls to the first rail it does.
@@ -379,8 +384,13 @@ export function SkillConsole({ agent, slug, skillId, priceUsd, endpoint, example
           <h3>
             Pay <span className="num">{formatUsd(priceUsd)}</span> and run
           </h3>
+          {discount ? (
+            <p className="counter__hint">
+              Your $KOLY ({discount.tier}) takes {percent(discount.bps)} off: you pay <span className="num">{formatUsd(discountedPrice(priceUsd, discount.bps))}</span>.
+            </p>
+          ) : null}
           <fieldset className="rails-pick">
-            <legend>Rail for the HYPE payment</legend>
+            <legend>How to pay</legend>
             <div className="rails-pick__options">
               {shownRails.map((r) => (
                 <label key={r.id} className="rails-pick__option">
@@ -422,6 +432,30 @@ export function SkillConsole({ agent, slug, skillId, priceUsd, endpoint, example
       </div>
     </section>
   );
+}
+
+/** The connected wallet's $KOLY tier, when it has one. Null while loading, without a token, or below every tier. */
+function useHolderDiscount(address: string | null): { tier: string; bps: number } | null {
+  const [d, setD] = useState<{ address: string; tier: string; bps: number } | null>(null);
+  useEffect(() => {
+    if (!address) return;
+    let alive = true;
+    fetch(`/api/v1/token/holding?address=${address}`, { headers: { accept: "application/json" } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { tier?: { name: string } | null; discountBps?: number } | null) => {
+        if (alive && j?.tier && j.discountBps) setD({ address, tier: j.tier.name, bps: j.discountBps });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [address]);
+  return d && d.address === address ? { tier: d.tier, bps: d.bps } : null;
+}
+
+/** The price after a discount, in dollars (display only; the server's quote is what is paid). */
+function discountedPrice(priceUsd: string, bps: number): string {
+  return String(Math.floor(Number(priceUsd) * (10_000 - bps) * 1e4) / 1e8);
 }
 
 function OutcomeView({ o, skillId }: { o: Outcome; skillId: string }) {

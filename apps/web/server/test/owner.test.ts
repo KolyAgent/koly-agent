@@ -5,6 +5,7 @@ import type { Chains, Net } from "@kolyagent/skills";
 import { buyer, QUOTE_KEY, SELLER_KEY, seller } from "../../../../packages/pay/test/helpers.ts";
 import { loadConfig } from "../config.ts";
 import type { App } from "../handlers.ts";
+import { GovernanceStore } from "../governance.ts";
 import { FailureLimiter, ResultCache, TrialLimiter } from "../limits.ts";
 import { handleOwnerSummary, type OwnerSummary } from "../owner.ts";
 import { Refunder } from "../refunds.ts";
@@ -59,7 +60,7 @@ async function setup(opts: { token?: string | null; hops?: number } = {}) {
     results: new ResultCache(),
     inFlight: new Map(),
     payments,
-    ownerGuard: new FailureLimiter(10, 15 * 60_000),
+    ownerGuard: new FailureLimiter(10, 15 * 60_000), token: null, governance: new GovernanceStore(null),
   };
   return { app, now };
 }

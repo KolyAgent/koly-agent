@@ -17,8 +17,10 @@ import {
   type SettleResult,
 } from "@kolyagent/pay";
 
-// Paying a skill from a browser wallet. EVM rails: the wallet sends the HYPE transfer itself (with the quote id as
-// calldata) and the hash is the proof. HyperCore: the wallet signs a spotSend, which the server submits.
+// Paying a skill from a browser wallet. EVM rails: the wallet sends the transfer itself (HYPE with the quote id as
+// calldata, or $KOLY's transfer(payTo, amount) with the quote id after it) and the hash is the proof. HyperCore: the
+// wallet signs a spotSend, which the server submits. The first request names the paying address (KOLY-PAYER), so a
+// $KOLY holder is quoted with their discount.
 
 /** The wallet connected from the masthead (see lib/wagmi.ts): its EIP-1193 provider and the account that pays. */
 export interface ConnectedWallet {
@@ -79,7 +81,7 @@ export async function payAndCall(endpoint: string, input: unknown, rail: RailId,
   const call = (headers: Record<string, string> = {}) => fetch(endpoint, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
 
   onStage("quote");
-  const first = await call();
+  const first = await call({ "KOLY-PAYER": connected.address });
   if (first.status !== 402) return { status: first.status, body: await first.json().catch(() => null), settle: null };
   const required = (await first.json()) as PaymentRequired;
   const req = pickRequirement(required, [rail]);

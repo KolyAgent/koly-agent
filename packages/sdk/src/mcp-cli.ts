@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { privateKeyToAccount } from "viem/accounts";
-import type { RailId } from "@kolyagent/pay";
+import type { HypeRailId as RailId } from "@kolyagent/pay";
 import { Koly, type KolyOptions } from "./client.ts";
 import { memoryLedger } from "./ledger.ts";
 import { fileSpendLedger } from "./ledger-file.ts";

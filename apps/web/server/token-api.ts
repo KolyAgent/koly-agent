@@ -77,10 +77,14 @@ export async function handleGovernance(app: App, nowMs = Date.now()): Promise<Re
   const token = app.token;
   if (!token) return offline();
   if (tallyCache && nowMs - tallyCache.at < TALLY_TTL_MS) return json(200, tallyCache.body, { "cache-control": "public, max-age=15" });
-  // Votes are weighed on live balances, never cached ones: a stale balance could count tokens that already moved.
-  const balanceOf = (a: `0x${string}`) => token.balanceOf(a, true);
   const proposals = await Promise.all(
-    PROPOSALS.map(async (p) => ({ ...p, state: proposalState(p, nowMs), tally: await app.governance.tally(p, balanceOf, token.spec.decimals, nowMs) })),
+    PROPOSALS.map(async (p) => {
+      const state = proposalState(p, nowMs);
+      // A running count may use the 30-second balance cache; the final count, written once, reads the chain.
+      const fresh = state === "closed";
+      const balanceOf = (a: `0x${string}`) => token.balanceOf(a, fresh);
+      return { ...p, state, tally: await app.governance.tally(p, balanceOf, token.spec.decimals, nowMs) };
+    }),
   );
   const body = { live: true, symbol: token.spec.symbol, signing: { domain: GOVERNANCE.domain, types: VOTE_TYPES, primaryType: "Vote", ttlSeconds: GOVERNANCE.signatureTtlSeconds }, proposals };
   tallyCache = { at: nowMs, body };

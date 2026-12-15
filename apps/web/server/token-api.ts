@@ -77,7 +77,8 @@ export async function handleGovernance(app: App, nowMs = Date.now()): Promise<Re
   const token = app.token;
   if (!token) return offline();
   if (tallyCache && nowMs - tallyCache.at < TALLY_TTL_MS) return json(200, tallyCache.body, { "cache-control": "public, max-age=15" });
-  const balanceOf = (a: `0x${string}`) => token.balanceOf(a);
+  // Votes are weighed on live balances, never cached ones: a stale balance could count tokens that already moved.
+  const balanceOf = (a: `0x${string}`) => token.balanceOf(a, true);
   const proposals = await Promise.all(
     PROPOSALS.map(async (p) => ({ ...p, state: proposalState(p, nowMs), tally: await app.governance.tally(p, balanceOf, token.spec.decimals, nowMs) })),
   );
@@ -100,7 +101,7 @@ export async function handleVote(app: App, req: Request, nowMs = Date.now()): Pr
   }
   const p = typeof v?.proposal === "string" ? findProposal(v.proposal) : null;
   if (!p) return json(404, errorBody("not_found", "No such proposal."));
-  const r = await app.governance.cast(p, v, (a) => token.balanceOf(a), nowMs).catch(() => null);
+  const r = await app.governance.cast(p, v, (a) => token.balanceOf(a, true), nowMs).catch(() => null);
   if (!r) return json(503, errorBody("chain_unavailable", "Your balance could not be read from Elysium; sign and send again in a moment."));
   if (!r.ok) return json(r.error === "not_open" ? 409 : 400, errorBody(r.error, r.message));
   tallyCache = null;

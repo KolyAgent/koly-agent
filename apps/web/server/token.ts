@@ -97,10 +97,11 @@ export class TokenService {
     return this.opts.price.tokenUsd();
   }
 
-  async balanceOf(owner: Address): Promise<bigint> {
+  /** The balance of `owner`, cached for 30 s. `fresh` reads the chain every time; votes use it. */
+  async balanceOf(owner: Address, fresh = false): Promise<bigint> {
     const key = owner.toLowerCase();
     const hit = this.balances.get(key);
-    if (hit && this.now() - hit.at < BALANCE_TTL_MS) return hit.value;
+    if (!fresh && hit && this.now() - hit.at < BALANCE_TTL_MS) return hit.value;
     const r = await this.opts.client.call({ to: this.spec.token, data: encodeFunctionData({ abi: BALANCE_OF, functionName: "balanceOf", args: [getAddress(owner)] }) });
     const value = decodeFunctionResult({ abi: BALANCE_OF, functionName: "balanceOf", data: r.data ?? "0x" });
     if (this.balances.size > 10_000) this.balances.clear();

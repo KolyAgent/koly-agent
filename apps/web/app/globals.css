@@ -4559,3 +4559,27 @@ main:has(> .closing:last-child) + .colophon {
   color: var(--bronze);
   overflow-wrap: anywhere;
 }
+
+/* Header link to the public source code. On narrow screens only the mark shows. */
+.masthead__nav > ul > li > a.masthead__source {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+@media (max-width: 560px) {
+  .masthead__source-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 420px) {
+  .masthead__nav > ul {
+    gap: 0.8rem;
+  }
+}

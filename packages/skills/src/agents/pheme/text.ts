@@ -31,12 +31,23 @@ export function unwrapCdata(s: string): { text: string; hadCdata: boolean } {
 
 /** Removes markup and keeps the readable text. Script and style bodies are dropped, not kept as text. */
 export function stripTags(html: string): string {
-  return html
+  const text = html
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, " ")
     .replace(/<\/?(p|div|br|li|ul|ol|h[1-6]|tr|td|th|section|article|blockquote|pre|figure|figcaption|table|hr)\b[^>]*>/gi, "\n")
     .replace(/<\/?(td|th|dd|dt|img|input)\b[^>]*>/gi, " ")
     .replace(/<[^>]*>/g, ""); // inline tags join their text: "<a>bitcoin</a>." stays "bitcoin."
+  return removeTagsFully(text);
+}
+
+/** Removes tags until none is left, so a nested one such as "<scr<b>ipt>" cannot leave a tag behind. */
+function removeTagsFully(s: string): string {
+  let out = s;
+  for (let prev = ""; out !== prev; ) {
+    prev = out;
+    out = out.replace(/<[^>]*>/g, "");
+  }
+  return out;
 }
 
 export function collapseWhitespace(s: string): string {

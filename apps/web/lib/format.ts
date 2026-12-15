@@ -42,3 +42,10 @@ export function plural(n: number, one: string, many = `${one}s`): string {
 export function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
+
+/** The string without trailing slashes. A loop rather than /\/+$/, which backtracks on long runs of slashes. */
+export function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return s.slice(0, end);
+}

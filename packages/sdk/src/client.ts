@@ -28,6 +28,13 @@ import {
 import { hyperliquidPriceFeed, type PriceFeed } from "@kolyagent/pay";
 import { memoryLedger, type SpendLedger, type SpendRecord } from "./ledger.ts";
 
+/** The string without trailing slashes. A loop rather than /\/+$/, which backtracks on long runs of slashes. */
+function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return s.slice(0, end);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Public types
 
@@ -296,7 +303,7 @@ export class Koly {
   private catalogCache: { at: number; value: Catalog } | null = null;
 
   constructor(options: KolyOptions = {}) {
-    this.baseUrl = (options.baseUrl ?? "https://kolyagent.com").replace(/\/+$/, "");
+    this.baseUrl = trimTrailingSlashes(options.baseUrl ?? "https://kolyagent.com");
     this.network = options.network ?? "mainnet";
     this.account = options.account;
     this.specs = this.network === "mainnet" ? MAINNET_RAILS : TESTNET_RAILS;

@@ -1,9 +1,10 @@
 import { AGENTS, inputJsonSchema, type AgentDef, type SkillDef } from "@kolyagent/skills";
+import { trimTrailingSlashes } from "./format.ts";
 
 // Server-side view of the house catalog as plain, serialisable data. Pages read from here; client components only
 // ever receive these plain objects as props (the skills package is Node code and must not reach the browser).
 
-export const SITE_URL = (process.env.KOLY_PUBLIC_URL ?? "https://kolyagent.com").replace(/\/+$/, "");
+export const SITE_URL = trimTrailingSlashes(process.env.KOLY_PUBLIC_URL ?? "https://kolyagent.com");
 
 export interface SkillView {
   id: string;

@@ -4,7 +4,9 @@ Koly Agent takes payments and reads wallets, so security reports get priority ov
 
 ## Reporting a vulnerability
 
-Report privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**. Do not open a public issue for a security problem.
+Report privately through GitHub: open [a private security advisory](https://github.com/KolyAgent/koly-agent/security/advisories/new) (the repository's **Security** tab, then **Report a vulnerability**). Do not open a public issue for a security problem.
+
+GitHub's guide to [privately reporting a vulnerability](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability) explains the form.
 
 Please include:
 

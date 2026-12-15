@@ -77,10 +77,17 @@ export function cleanLink(u: string): string {
   }
 }
 
+/** The string without trailing slashes. A loop rather than /\/+$/, which backtracks on long runs of slashes. */
+function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return s.slice(0, end);
+}
+
 function normUrl(u: string): string {
   try {
     const x = new URL(u);
-    return `${x.hostname.replace(/^www\./, "").toLowerCase()}${x.pathname.replace(/\/+$/, "")}`;
+    return `${x.hostname.replace(/^www\./, "").toLowerCase()}${trimTrailingSlashes(x.pathname)}`;
   } catch {
     return u.toLowerCase();
   }

@@ -6,7 +6,7 @@
 // Answers come from live public data at the time of recording, so they go stale: re-record before a release. The keys
 // are the server's own (XAI_API_KEY): set it to record the sources that need it, as the live server would use them.
 
-import { writeFileSync, readFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGENTS, createChains, createNet, runSkill } from "@kolyagent/skills";
@@ -20,7 +20,17 @@ export interface Sample {
 }
 
 const only = process.argv[2] ?? "";
-const samples: Record<string, Sample> = existsSync(OUT) ? JSON.parse(readFileSync(OUT, "utf8")) : {};
+/** The samples recorded so far; none when the file does not exist yet. */
+function readSamples(): Record<string, Sample> {
+  try {
+    return JSON.parse(readFileSync(OUT, "utf8")) as Record<string, Sample>;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw err;
+  }
+}
+
+const samples = readSamples();
 const net = createNet();
 const deps = {
   net,

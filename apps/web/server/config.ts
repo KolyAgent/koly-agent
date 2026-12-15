@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { RailId } from "@kolyagent/pay";
+import { trimTrailingSlashes } from "../lib/format.ts";
 
 // Everything the server reads from its environment, checked once at start. Secrets stay in this object and are
 // never logged or sent to the browser.
@@ -84,7 +85,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   return {
     network,
-    publicUrl: (env.KOLY_PUBLIC_URL ?? "http://localhost:3000").replace(/\/+$/, ""),
+    publicUrl: trimTrailingSlashes(env.KOLY_PUBLIC_URL ?? "http://localhost:3000"),
     payTo,
     refundKey,
     quoteKey,

@@ -1,0 +1,19 @@
+# Koly Agent entry on its own port (8780), separate from anything else on the server. Two kinds of traffic reach it:
+#   - https://kolyagent.com, through the server's main HTTPS proxy, which connects from a private Docker address;
+#   - direct visits to http://<server ip>:8780.
+# Only a proxy on a private address is trusted to name the client. Caddy works out the real client address and
+# sends exactly one X-Forwarded-For entry, so the app trusts one proxy hop either way, and a direct visitor cannot
+# fake theirs.
+{
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+:80 {
+	encode zstd gzip
+	header -Server
+	reverse_proxy web:3000 {
+		header_up X-Forwarded-For {client_ip}
+	}
+}

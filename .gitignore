@@ -1,0 +1,13 @@
+node_modules/
+.next/
+dist/
+out/
+.env*
+!.env.example
+data/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+AGENTS.md
+.npm-stage/
+.vscode/

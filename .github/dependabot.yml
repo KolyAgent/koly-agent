@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      wallet:
+        patterns: ["wagmi", "viem", "@rainbow-me/*", "@tanstack/*"]
+      lint:
+        patterns: ["eslint", "@eslint/*", "typescript-eslint", "eslint-plugin-*", "@next/eslint-plugin-next", "globals"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

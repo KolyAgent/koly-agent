@@ -1,0 +1,11 @@
+**/node_modules
+**/.next
+**/data
+**/*.tsbuildinfo
+.git
+.env
+.env.*
+!.env.example
+contracts
+deploy
+**/e2e

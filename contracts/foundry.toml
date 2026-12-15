@@ -1,0 +1,43 @@
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+cache_path = "cache"
+libs = ["lib"]
+solc_version = "0.8.28"
+optimizer = true
+optimizer_runs = 200
+evm_version = "cancun"
+via_ir = false
+remappings = [
+    "forge-std/=lib/forge-std/src/",
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+]
+# Scripts never write files; tests do not need file system access.
+fs_permissions = []
+
+[fuzz]
+runs = 1000
+seed = "0x4b6f6c79626f73"
+
+[invariant]
+runs = 256
+depth = 64
+fail_on_revert = true
+
+[profile.ci.fuzz]
+runs = 10000
+
+[rpc_endpoints]
+elysium = "https://rpc.elysium.kinetiq.xyz"
+
+
+[fmt]
+line_length = 120
+
+[lint]
+# Lint production sources only; tests use deliberate narrowing casts.
+ignore = ["test/**/*.sol"]
+# receiptLeaf keeps plain keccak256 for readability; it is a pure helper, not on a hot path.
+exclude_lints = ["asm-keccak256"]

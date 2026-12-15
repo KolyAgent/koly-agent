@@ -1,0 +1,32 @@
+# Koly Agent preview server. Its own project, network and volumes; shares nothing with other stacks.
+# The project keeps its first name, kolybos, so the volumes that hold the payment ledger stay attached.
+#   docker compose -p kolybos -f deploy/preview/docker-compose.yml up -d --build
+name: kolybos
+services:
+  web:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        KOLY_PUBLIC_URL: ${KOLY_PUBLIC_URL:?KOLY_PUBLIC_URL missing}
+        NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: ${NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID:-}
+    restart: unless-stopped
+    expose: ["3000"]
+    env_file: [.env]
+    environment:
+      KOLY_TRUST_PROXY_HOPS: "1"
+    volumes:
+      - data:/data
+    deploy: { resources: { limits: { cpus: "1.5", memory: 1g } } }
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["${KOLY_BIND:-127.0.0.1}:${KOLY_PORT:-8780}:80"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on: [web]
+    deploy: { resources: { limits: { cpus: "0.25", memory: 128m } } }
+volumes:
+  data:
+  caddy-data:

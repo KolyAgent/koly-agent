@@ -1,0 +1,33 @@
+# For Coolify (Docker Compose build pack) or plain `docker compose`. Coolify adds its own Traefik labels and TLS;
+# set the domain (kolyagent.com) in Coolify, not here. Secrets go in Coolify's environment settings, never in git.
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        KOLY_PUBLIC_URL: ${KOLY_PUBLIC_URL:-https://kolyagent.com}
+        NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: ${NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID:-}
+    restart: unless-stopped
+    expose:
+      - "3000"
+    environment:
+      KOLY_NETWORK: ${KOLY_NETWORK:-mainnet}
+      KOLY_PUBLIC_URL: ${KOLY_PUBLIC_URL:-https://kolyagent.com}
+      KOLY_PAY_TO: ${KOLY_PAY_TO}
+      KOLY_QUOTE_KEY: ${KOLY_QUOTE_KEY}
+      KOLY_REFUND_KEY: ${KOLY_REFUND_KEY:-}
+      KOLY_RAILS: ${KOLY_RAILS:-elysium,hyperevm,hypercore}
+      KOLY_TRUST_PROXY_HOPS: ${KOLY_TRUST_PROXY_HOPS:-1}
+      KOLY_TRIAL_PER_DAY: ${KOLY_TRIAL_PER_DAY:-5}
+      KOLY_OWNER_TOKEN: ${KOLY_OWNER_TOKEN:-}
+      XAI_API_KEY: ${XAI_API_KEY:-}
+      KOLY_RPC_ELYSIUM: ${KOLY_RPC_ELYSIUM:-}
+      KOLY_RPC_HYPEREVM: ${KOLY_RPC_HYPEREVM:-}
+    volumes:
+      - koly-data:/data
+    mem_limit: 768m
+    cpus: 1.0
+
+volumes:
+  koly-data:

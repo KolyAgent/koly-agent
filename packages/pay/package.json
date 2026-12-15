@@ -1,0 +1,24 @@
+{
+  "name": "@kolyagent/pay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pay-per-call in HYPE over x402: native HYPE on Elysium and HyperEVM, and HYPE spot sends on HyperCore.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./server": "./src/server.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "e2e:fork": "node e2e/fork.ts",
+    "e2e:hypercore": "node e2e/hypercore-testnet.ts"
+  },
+  "dependencies": {
+    "viem": "^2.40.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

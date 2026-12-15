@@ -31,7 +31,7 @@ export const metadata: Metadata = {
     url: "/",
     locale: "en_US",
   },
-  twitter: { card: "summary_large_image", title: BRAND.title, description: BRAND.description },
+  twitter: { card: "summary_large_image", site: BRAND.xHandle, creator: BRAND.xHandle, title: BRAND.title, description: BRAND.description },
 };
 
 export const viewport: Viewport = {
@@ -56,7 +56,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           data={{
             "@context": "https://schema.org",
             "@graph": [
-              { "@type": "Organization", "@id": `${SITE_URL}/#org`, name: BRAND.fullName, url: SITE_URL, logo: `${SITE_URL}/icon.svg`, slogan: BRAND.promise },
+              { "@type": "Organization", "@id": `${SITE_URL}/#org`, name: BRAND.fullName, url: SITE_URL, logo: `${SITE_URL}/icon.svg`, slogan: BRAND.promise, sameAs: [BRAND.x, BRAND.github] },
               { "@type": "WebSite", "@id": `${SITE_URL}/#site`, name: BRAND.fullName, url: SITE_URL, description: BRAND.description, publisher: { "@id": `${SITE_URL}/#org` } },
             ],
           }}

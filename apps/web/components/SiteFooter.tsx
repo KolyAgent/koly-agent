@@ -51,6 +51,16 @@ export function SiteFooter() {
               <Link href="/rules">The rules</Link>
             </li>
             <li>
+              <a href={BRAND.x} rel="me noopener" target="_blank">
+                X {BRAND.xHandle}
+              </a>
+            </li>
+            <li>
+              <a href={BRAND.github} rel="noopener" target="_blank">
+                Source on GitHub
+              </a>
+            </li>
+            <li>
               <Link href="/about">About</Link>
             </li>
             <li>

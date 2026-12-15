@@ -9,7 +9,8 @@
 agents that trade and move money on Hyperliquid, HyperEVM and Elysium. Each call costs a fixed fee, set in dollars and
 paid in HYPE over [x402](https://www.x402.org/). No account and no API key.
 
-Live at **[kolyagent.com](https://kolyagent.com)**, where every skill can be tried free.
+Live at **[kolyagent.com](https://kolyagent.com)**, where every skill can be tried free. News on X:
+[@kolyagent](https://x.com/kolyagent).
 
 ## How a call works
 

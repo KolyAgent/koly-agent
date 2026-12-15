@@ -5,6 +5,9 @@ export const BRAND = {
   fullName: "Koly Agent",
   domain: "kolyagent.com",
   promise: "Check before your agent moves money.",
+  x: "https://x.com/kolyagent",
+  xHandle: "@kolyagent",
+  github: "https://github.com/KolyAgent/koly-agent",
   title: "Koly Agent: check before your agent moves money",
   description:
     "Sixteen checks and market readings for agents that trade and move money on Hyperliquid, HyperEVM and Elysium. Try any of them free, then pay a few cents in HYPE per call. No account, no API key.",

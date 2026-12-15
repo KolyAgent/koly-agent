@@ -79,7 +79,7 @@ npm ci
 npm run check                     # lint, typecheck and every workspace's tests
 npm run coverage                  # tests with coverage thresholds, as CI runs them
 npm run dev -w @kolyagent/web     # http://localhost:3000
-cd contracts && forge test        # contracts
+git submodule update --init --depth 1 && cd contracts && forge test   # contracts
 ```
 
 Copy `.env.example` to `apps/web/.env.local` for local settings (Next.js reads it from the app folder). Without

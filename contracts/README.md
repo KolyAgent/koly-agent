@@ -297,24 +297,22 @@ Deployment: `KolyRegistry` about 1.37M gas (6,278 bytes), `KolyReceipts` about 1
 
 ## Dependencies
 
-Vendored in `lib/` (there are no git submodules):
+Git submodules in `lib/`, each pinned to a release tag:
 
 | Library | Version | Path |
 | --- | --- | --- |
-| forge-std | v1.11.0 | `lib/forge-std` |
-| OpenZeppelin Contracts | v5.4.0 | `lib/openzeppelin-contracts` |
+| [forge-std](https://github.com/foundry-rs/forge-std) | v1.11.0 | `lib/forge-std` |
+| [OpenZeppelin Contracts](https://github.com/OpenZeppelin/openzeppelin-contracts) | v5.4.0 | `lib/openzeppelin-contracts` |
 
-How they were installed, from this folder (it must already contain `foundry.toml`, or forge installs into the repo
-root instead):
+Fetch them after cloning, from the repository root:
 
 ```sh
-forge install --no-git --shallow foundry-rs/forge-std@v1.11.0 OpenZeppelin/openzeppelin-contracts@v5.4.0
-rm -rf lib/openzeppelin-contracts/lib   # OpenZeppelin's own test submodules, not needed to compile
+git submodule update --init --depth 1
 ```
 
-`--no-git` clones the tagged release and removes its `.git` folder, so no submodule entries are created in the
-parent repository. Commit `lib/` as plain files. Remappings are in `foundry.toml`:
-`forge-std/` and `@openzeppelin/contracts/`.
+OpenZeppelin's own test submodules are not needed to compile, so do not pass `--recursive`. To move to a new
+release, check out its tag inside the submodule, commit the new pointer, and run `forge build && forge test`.
+Remappings are in `foundry.toml`: `forge-std/` and `@openzeppelin/contracts/`.
 
 ## Deploy
 

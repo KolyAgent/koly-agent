@@ -20,6 +20,7 @@ only, so no wallet is needed to work on the site or the skills.
 Contracts:
 
 ```sh
+git submodule update --init --depth 1   # forge-std and OpenZeppelin, once
 cd contracts
 forge fmt --check && forge build && forge test
 ```

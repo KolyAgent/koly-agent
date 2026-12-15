@@ -74,6 +74,7 @@ export default function TokenPage() {
         </div>
       </section>
 
+      {BUYBACK.wallet ? (
       <section className="band" id="buyback" aria-labelledby="buyback-title">
         <div className="wrap">
           <header className="band__head">
@@ -86,6 +87,7 @@ export default function TokenPage() {
           <BuybackLedgerView />
         </div>
       </section>
+      ) : null}
 
       <section className="band" id="vote" aria-labelledby="vote-title">
         <div className="wrap">

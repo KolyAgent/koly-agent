@@ -17,7 +17,7 @@ export function kolyUses(): { title: string; body: string }[] {
     },
     {
       title: "Fees buy $KOLY back",
-      body: `${percent(BUYBACK.shareBps)} of the fees from paid calls buys $KOLY on Montra ${BUYBACK.cadence}. Every buyback lands in one public wallet and is listed with its transaction.`,
+      body: `${percent(BUYBACK.shareBps)} of the fees from paid calls buys $KOLY on Montra ${BUYBACK.cadence}.${BUYBACK.wallet ? " Every buyback lands in one public wallet and is listed with its transaction." : ""}`,
     },
     {
       title: "Holders choose what gets built",
@@ -65,7 +65,7 @@ export function KolyBand() {
         </dl>
         <KolyContract />
         <p className="quiet">
-          <Link href="/token">Check your holder tier, see every buyback and vote on the token page.</Link>
+          <Link href="/token">{BUYBACK.wallet ? "Check your holder tier, see every buyback and vote on the token page." : "Check your holder tier and vote on the token page."}</Link>
         </p>
       </div>
     </section>

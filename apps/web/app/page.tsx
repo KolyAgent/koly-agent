@@ -122,7 +122,7 @@ const FAQ: { q: string; a: ReactNode }[] = [
             <>
               $KOLY is the token of Koly Agent, on Elysium. You can pay for any call with it, holding it lowers every fee, and holders vote on what Koly
               builds next. {percent(BUYBACK.shareBps)} of fees buys it back. The <Link href="/token">token page</Link> has the contract, your tier and
-              every buyback.
+              the votes.
             </>
           ),
         },

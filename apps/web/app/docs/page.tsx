@@ -330,7 +330,7 @@ export default async function DocsPage() {
                 [<code key="c">GET /api/v1/status</code>, "Rail health, the HYPE price, whether paid calls are open, and the free-run allowance."],
                 ...(tokenLive()
                   ? [
-                      [<code key="c">GET /api/v1/token</code>, "The $KOLY contract, its live price, the holder tiers and the buyback ledger."],
+                      [<code key="c">GET /api/v1/token</code>, "The $KOLY contract, its live price and the holder tiers."],
                       [<code key="c">GET /api/v1/token/holding</code>, "One address's $KOLY balance, its dollar value, tier and discount."],
                       [<code key="c">GET /api/v1/governance</code>, "Every proposal, whether it is open, and its count."],
                       [<code key="c">POST /api/v1/governance/vote</code>, "Records a signed holder vote."],
@@ -519,8 +519,8 @@ export default async function DocsPage() {
             <section aria-labelledby="koly">
               <h2 id="koly">$KOLY</h2>
               <p>
-                $KOLY (<code>{KOLY_TOKEN.address}</code>, {KOLY_TOKEN.decimals} decimals) is the token of Koly Agent on Elysium. It touches the API in four places: a
-                payment rail, a holder discount, a buyback ledger and holder votes. The <Link href="/token">token page</Link> shows the same numbers for people.
+                $KOLY (<code>{KOLY_TOKEN.address}</code>, {KOLY_TOKEN.decimals} decimals) is the token of Koly Agent on Elysium. It touches the API in three places: a
+                payment rail, a holder discount and holder votes. The <Link href="/token">token page</Link> shows the same numbers for people.
               </p>
 
               <h3 id="koly-pay">Paying in $KOLY</h3>
@@ -549,7 +549,7 @@ export default async function DocsPage() {
               <h3 id="koly-endpoints">Token endpoints</h3>
               <p>
                 <code>GET /api/v1/token</code> returns the contract, <code>priceUsd</code>, <code>holderTiers</code> and <code>buyback</code>: {percent(BUYBACK.shareBps)}{" "}
-                of fees buys $KOLY {BUYBACK.cadence}, and <code>buyback.ledger</code> lists every $KOLY the buyback wallet received, read from the Elysium explorer.{" "}
+                of fees buys $KOLY {BUYBACK.cadence}.{" "}
                 <code>GET /api/v1/token/holding?address=0x…</code> returns that address&apos;s <code>amount</code>, <code>usd</code>, <code>tier</code>,{" "}
                 <code>discountBps</code> and the <code>next</code> tier. <code>GET /api/v1/governance</code> returns every proposal with its <code>state</code>{" "}
                 (<code>upcoming</code>, <code>open</code> or <code>closed</code>) and <code>tally</code>, in whole $KOLY per option.

@@ -29,7 +29,7 @@
   "dependencies": {
     "@kolyagent/pay": "0.1.0",
     "undici": "^8.14.1",
-    "viem": "^2.40.0",
+    "viem": "^2.58.14",
     "zod": "^4.0.0"
   },
   "devDependencies": {

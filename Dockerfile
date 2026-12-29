@@ -1,5 +1,5 @@
 # Koly web + API. Build from the repository root:  docker build -t koly .
-FROM node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS deps
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS deps
 WORKDIR /repo
 COPY package.json package-lock.json ./
 COPY packages/pay/package.json packages/pay/
@@ -21,7 +21,7 @@ ARG NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID=""
 ENV NEXT_TELEMETRY_DISABLED=1 KOLY_PUBLIC_URL=$KOLY_PUBLIC_URL NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID=$NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID
 RUN mkdir -p apps/web/public && npm run build -w @kolyagent/web
 
-FROM node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS run
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS run
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
